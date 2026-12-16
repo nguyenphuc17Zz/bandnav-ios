@@ -1,0 +1,19 @@
+# Xcode & SwiftPM
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+Payload/
+*.ipa
+*.ipa.sha256
+build.log
+test.log
+info-plist.txt
+
+# macOS & OS
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

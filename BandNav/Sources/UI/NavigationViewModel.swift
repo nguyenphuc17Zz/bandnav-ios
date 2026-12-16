@@ -1,0 +1,660 @@
+import Foundation
+import SwiftUI
+import Combine
+import CoreLocation
+import UIKit
+
+@MainActor
+final class NavigationViewModel: ObservableObject {
+
+    // MARK: - Persisted State & Settings
+
+    @Published var settings: NavSettings {
+        didSet {
+            store.saveSettings(settings)
+            engine?.settings = settings
+        }
+    }
+    @Published var googleAPIKey: String {
+        didSet {
+            keychain.googleAPIKey = googleAPIKey
+        }
+    }
+    @Published private(set) var savedPlaces: [SavedPlace]
+    @Published private(set) var recentDestinations: [RecentDestination]
+    @Published private(set) var googleQuota: GoogleQuotaTracker
+
+    // MARK: - UI Flow State
+
+    @Published var searchQuery: String = ""
+    @Published private(set) var searchResults: [ResolvedDestination] = []
+    @Published private(set) var isSearching: Bool = false
+    @Published private(set) var isComputingRoutes: Bool = false
+    @Published private(set) var hasClipboardURLHint: Bool = false
+
+    @Published private(set) var previewDestination: ResolvedDestination?
+    @Published private(set) var candidateRoutes: [NavigationRoute] = []
+    @Published var selectedRouteIndex: Int = 0
+    @Published private(set) var routingNoticeBanner: String?
+
+    @Published private(set) var activeRoute: NavigationRoute?
+    @Published private(set) var activeSnapshot: NavigationSnapshot?
+    @Published private(set) var liveCoordinate: Coordinate?
+    @Published private(set) var lastBandPayload: BandAlertPayload?
+    @Published private(set) var isSimulating4x: Bool = false
+    @Published private(set) var isRerouting: Bool = false
+
+    @Published var showSettings: Bool = false
+    @Published var showAddPlaceSheet: Bool = false
+    @Published var errorMessage: String?
+    @Published var toastMessage: String?
+
+    // MARK: - Services
+
+    let locationService = LocationService()
+    let simulator = RouteSimulatorService()
+    let notifier = BandNotifier.shared
+    let remoteControl = RemoteControlService()
+    let voiceCoach = VoiceCoachService.shared
+
+    private let store = SavedPlacesStore.shared
+    private let keychain = KeychainStore.shared
+    private let linkResolver = LinkResolverService()
+    private let routingService = RoutingService()
+
+    private var engine: TurnByTurnEngine?
+    private var searchDebounceTask: Task<Void, Never>?
+    private var gpsWatchdogTimer: Timer?
+    private var lastLockScreenUpdateDate: Date = .distantPast
+    private var clipboardHintDismissedChangeCount: Int = -1
+    private var cancellables = Set<AnyCancellable>()
+
+    init() {
+        self.settings = store.loadSettings()
+        self.googleAPIKey = keychain.googleAPIKey
+        self.savedPlaces = store.loadSavedPlaces()
+        self.recentDestinations = store.loadRecents()
+        self.googleQuota = store.loadGoogleQuota()
+
+        // Forward nested ObservableObject changes so HomeView/ActiveNavigationView update immediately
+        locationService.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        notifier.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        simulator.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        remoteControl.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        wireCallbacks()
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch settings.appearance {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var selectedCandidateRoute: NavigationRoute? {
+        guard candidateRoutes.indices.contains(selectedRouteIndex) else { return candidateRoutes.first }
+        return candidateRoutes[selectedRouteIndex]
+    }
+
+    // MARK: - Lifecycle & Incoming URL (bandnav://)
+
+    func onAppBecameActive() {
+        locationService.requestOneShotFix()
+        Task { await notifier.refreshAuthorizationStatus() }
+        googleQuota = store.loadGoogleQuota()
+        detectClipboardURLSilently()
+    }
+
+    /// Handles `bandnav://go?input=...` (from Apple Shortcut) and `bandnav://place?name=...`.
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "bandnav" else { return }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let host = url.host?.lowercased() ?? ""
+
+        if host == "place",
+           let name = components?.queryItems?.first(where: { $0.name.lowercased() == "name" })?.value {
+            if let place = savedPlaces.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) {
+                selectSavedPlace(place)
+                return
+            }
+        }
+
+        let inputParam = components?.queryItems?.first(where: {
+            ["input", "url", "q", "text"].contains($0.name.lowercased())
+        })?.value
+
+        if let raw = inputParam?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            resolveAndPreview(input: raw, autoStartIfAllowed: false)
+        }
+    }
+
+    /// Uses iOS 15+ `detectedPatterns(for:)` with key path to detect a URL in clipboard WITHOUT triggering the paste dialog.
+    func detectClipboardURLSilently() {
+        let pasteboard = UIPasteboard.general
+        if pasteboard.changeCount == clipboardHintDismissedChangeCount {
+            hasClipboardURLHint = false
+            return
+        }
+        guard pasteboard.hasURLs || pasteboard.hasStrings else {
+            hasClipboardURLHint = false
+            return
+        }
+        Task {
+            do {
+                let patterns = try await pasteboard.detectedPatterns(for: [\.probableWebURL])
+                self.hasClipboardURLHint = patterns.contains(\.probableWebURL)
+            } catch {
+                self.hasClipboardURLHint = false
+            }
+        }
+    }
+
+    func dismissClipboardHint() {
+        clipboardHintDismissedChangeCount = UIPasteboard.general.changeCount
+        hasClipboardURLHint = false
+    }
+
+    func useClipboardLink() {
+        let text = UIPasteboard.general.string ?? UIPasteboard.general.url?.absoluteString ?? ""
+        dismissClipboardHint()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            errorMessage = "Không đọc được link trong bộ nhớ tạm."
+            return
+        }
+        resolveAndPreview(input: trimmed, autoStartIfAllowed: false)
+    }
+
+    func handlePastedStrings(_ strings: [String]) {
+        guard let combined = strings.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            return
+        }
+        dismissClipboardHint()
+        resolveAndPreview(input: combined, autoStartIfAllowed: false)
+    }
+
+    // MARK: - Search & Route Preview
+
+    func onSearchQueryChanged(_ newValue: String) {
+        searchDebounceTask?.cancel()
+        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            searchResults = []
+            isSearching = false
+            return
+        }
+        // If user pasted a URL or raw coordinates, don't spam MKLocalSearch autocomplete
+        if GoogleMapsLinkParser.looksLikeMapLinkOrCoords(trimmed) {
+            searchResults = []
+            isSearching = false
+            return
+        }
+
+        searchDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            isSearching = true
+            do {
+                let items = try await linkResolver.searchPlaces(
+                    query: trimmed,
+                    near: locationService.latestCoordinate,
+                    limit: 6
+                )
+                guard !Task.isCancelled else { return }
+                searchResults = items
+            } catch {
+                if !Task.isCancelled { searchResults = [] }
+            }
+            isSearching = false
+        }
+    }
+
+    func submitSearchBar() {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        searchResults = []
+        resolveAndPreview(input: trimmed, autoStartIfAllowed: false)
+    }
+
+    func selectSearchResult(_ destination: ResolvedDestination) {
+        searchQuery = ""
+        searchResults = []
+        loadRoutePreview(to: destination, autoStart: false)
+    }
+
+    func selectSavedPlace(_ place: SavedPlace) {
+        let dest = ResolvedDestination(name: place.name, address: place.address, coordinate: place.coordinate)
+        loadRoutePreview(to: dest, autoStart: settings.instantStartForSavedPlaces)
+    }
+
+    func selectRecentDestination(_ recent: RecentDestination) {
+        let dest = ResolvedDestination(name: recent.name, address: recent.address, coordinate: recent.coordinate)
+        loadRoutePreview(to: dest, autoStart: false)
+    }
+
+    func resolveAndPreview(input: String, autoStartIfAllowed: Bool) {
+        if activeRoute != nil {
+            stopNavigation(clearAlerts: false)
+        }
+        isComputingRoutes = true
+        routingNoticeBanner = nil
+
+        Task {
+            do {
+                let origin = await acquireOriginCoordinate()
+                let destination = try await linkResolver.resolve(input: input, near: origin)
+                await computeAndShowRoutes(from: origin, to: destination, autoStart: autoStartIfAllowed)
+            } catch {
+                isComputingRoutes = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func loadRoutePreview(to destination: ResolvedDestination, autoStart: Bool) {
+        if activeRoute != nil {
+            stopNavigation(clearAlerts: false)
+        }
+        isComputingRoutes = true
+        routingNoticeBanner = nil
+
+        Task {
+            let origin = await acquireOriginCoordinate()
+            await computeAndShowRoutes(from: origin, to: destination, autoStart: autoStart)
+        }
+    }
+
+    func toggleQuickMotorbikeAvoidance() {
+        let currentlyMotorbikeSafe = settings.avoidHighways && settings.avoidTolls
+        settings.avoidHighways = !currentlyMotorbikeSafe
+        settings.avoidTolls = !currentlyMotorbikeSafe
+        if let dest = previewDestination {
+            loadRoutePreview(to: dest, autoStart: false)
+        }
+    }
+
+    func closePreview() {
+        previewDestination = nil
+        candidateRoutes = []
+        selectedRouteIndex = 0
+        routingNoticeBanner = nil
+    }
+
+    private func computeAndShowRoutes(
+        from origin: Coordinate,
+        to destination: ResolvedDestination,
+        autoStart: Bool
+    ) async {
+        do {
+            let outcome = try await routingService.computeRoutes(from: origin, to: destination, settings: settings)
+            googleQuota = store.loadGoogleQuota()
+
+            if outcome.fellBackFromQuotaCap {
+                routingNoticeBanner = "Đã chạm trần an toàn \(settings.googleMonthlySoftCap) lượt Google/tháng — tự chuyển sang Apple MapKit miễn phí."
+            } else if let gErr = outcome.fellBackFromGoogleError {
+                routingNoticeBanner = "Google Routes tạm lỗi, đã tự chuyển sang Apple MapKit (\(gErr))."
+            } else {
+                routingNoticeBanner = nil
+            }
+
+            previewDestination = destination
+            candidateRoutes = outcome.routes
+            selectedRouteIndex = 0
+            isComputingRoutes = false
+
+            if autoStart, let first = outcome.routes.first {
+                startNavigation(route: first, simulate4x: false)
+            }
+        } catch {
+            isComputingRoutes = false
+            errorMessage = "Không tính được tuyến đường: \(error.localizedDescription)"
+        }
+    }
+
+    /// Gets current GPS fix, or waits briefly (~2s) for a fix, falling back to HCMC center only if GPS unavailable.
+    private func acquireOriginCoordinate() async -> Coordinate {
+        if let existing = locationService.latestCoordinate {
+            return existing
+        }
+        locationService.requestPermission()
+        locationService.requestOneShotFix()
+        for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if let loc = locationService.latestCoordinate {
+                return loc
+            }
+        }
+        // Fallback coordinate (HCMC District 1) if simulator/GPS permission denied
+        return Coordinate(latitude: 10.7769, longitude: 106.7009)
+    }
+
+    // MARK: - Active Navigation Lifecycle
+
+    func startSelectedRoute(simulate4x: Bool) {
+        guard let route = selectedCandidateRoute else { return }
+        startNavigation(route: route, simulate4x: simulate4x)
+    }
+
+    func startNavigation(route: NavigationRoute, simulate4x: Bool) {
+        stopNavigation(clearAlerts: true, returnToHome: false)
+
+        Task {
+            _ = await notifier.requestAuthorization()
+        }
+
+        recentDestinations = store.recordRecent(
+            name: route.destinationName,
+            address: route.destinationAddress ?? "",
+            coordinate: route.destinationCoordinate
+        )
+
+        let navEngine = TurnByTurnEngine(route: route, settings: settings)
+        self.engine = navEngine
+        self.activeRoute = route
+        self.isSimulating4x = simulate4x
+        let initialSnap = navEngine.startSnapshot()
+        self.activeSnapshot = initialSnap
+        self.liveCoordinate = route.steps.first?.startCoordinate ?? locationService.latestCoordinate
+
+        if settings.bandRemoteControlEnabled {
+            let initialPayload = BandNotificationFormatter.formatOnDemand(snapshot: initialSnap, settings: settings)
+            remoteControl.start(
+                initialTitle: initialPayload.title,
+                initialSubtitle: initialSnap.toRoadName ?? route.destinationName
+            )
+        }
+
+        if simulate4x {
+            showToast("Đang chạy thử 4x — bạn có thể khóa màn hình iPhone để test rung trên Band!")
+            simulator.start(route: route)
+        } else {
+            locationService.startNavigationTracking()
+            startGPSWatchdog()
+        }
+    }
+
+    func stopNavigation(clearAlerts: Bool = false, returnToHome: Bool = true) {
+        simulator.stop()
+        locationService.stopNavigationTracking()
+        stopGPSWatchdog()
+        remoteControl.stop()
+        voiceCoach.stopSpeaking()
+        if clearAlerts {
+            notifier.clearDeliveredNavigationAlerts()
+        }
+
+        engine = nil
+        activeRoute = nil
+        activeSnapshot = nil
+        liveCoordinate = nil
+        isSimulating4x = false
+        isRerouting = false
+        if returnToHome {
+            previewDestination = nil
+            candidateRoutes = []
+            selectedRouteIndex = 0
+            routingNoticeBanner = nil
+        }
+    }
+
+    func resendCurrentAlertToBand() {
+        guard let snap = activeSnapshot else { return }
+        let payload = BandNotificationFormatter.formatOnDemand(snapshot: snap, settings: settings)
+        deliverToBandAndVoice(payload)
+        showToast("Đã bắn lại chỉ đường lên Band 11 Pro")
+    }
+
+    func triggerManualReroute() {
+        guard let route = activeRoute, !isRerouting else { return }
+        let origin: Coordinate
+        if let loc = locationService.latestCoordinate, !isSimulating4x {
+            origin = loc
+        } else {
+            origin = route.steps.first?.startCoordinate ?? route.destinationCoordinate
+        }
+        performReroute(from: origin, destinationName: route.destinationName, destinationAddress: route.destinationAddress, destinationCoord: route.destinationCoordinate)
+    }
+
+    // MARK: - Saved Places Management
+
+    func addSavedPlace(name: String, iconName: String, input: String, useCurrentLocation: Bool) async throws {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw LinkResolverError.emptyInput
+        }
+
+        let resolved: ResolvedDestination
+        if useCurrentLocation {
+            let coord = await acquireOriginCoordinate()
+            resolved = try await linkResolver.resolve(
+                input: "\(coord.latitude), \(coord.longitude)",
+                near: coord
+            )
+        } else {
+            resolved = try await linkResolver.resolve(input: input, near: locationService.latestCoordinate)
+        }
+
+        let place = SavedPlace(
+            name: trimmedName,
+            address: resolved.address.isEmpty ? resolved.name : resolved.address,
+            iconName: iconName,
+            coordinate: resolved.coordinate
+        )
+        savedPlaces.append(place)
+        store.saveSavedPlaces(savedPlaces)
+    }
+
+    func deleteSavedPlace(_ place: SavedPlace) {
+        savedPlaces.removeAll { $0.id == place.id }
+        store.saveSavedPlaces(savedPlaces)
+    }
+
+    func clearRecents() {
+        store.clearRecents()
+        recentDestinations = []
+    }
+
+    // MARK: - Settings Test Utilities
+
+    func triggerTestBuzz(doublePulseSample: Bool) {
+        Task {
+            let granted = await notifier.requestAuthorization()
+            guard granted else {
+                errorMessage = "Vui lòng bật quyền Thông báo cho BandNav trong Cài đặt iPhone."
+                return
+            }
+            notifier.scheduleTestBuzz(settings: settings, doublePulseSample: doublePulseSample)
+            showToast("Sẽ rung sau 3 giây — hãy khóa màn hình iPhone ngay!")
+        }
+    }
+
+    func triggerFontTest() {
+        Task {
+            let granted = await notifier.requestAuthorization()
+            guard granted else {
+                errorMessage = "Vui lòng bật quyền Thông báo cho BandNav trong Cài đặt iPhone."
+                return
+            }
+            notifier.scheduleFontTest(style: settings.symbolStyle)
+            showToast("Sẽ gửi thẻ kiểm tra ký tự sau 3 giây — khóa màn hình ngay!")
+        }
+    }
+
+    // MARK: - Internal Engine Wiring
+
+    private func wireCallbacks() {
+        locationService.onLocationUpdate = { [weak self] location in
+            guard let self, !self.isSimulating4x else { return }
+            let coord = Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
+            self.feedEngine(
+                coordinate: coord,
+                speedMps: location.speed,
+                accuracy: location.horizontalAccuracy,
+                timestamp: location.timestamp
+            )
+        }
+
+        simulator.onSimulatedFix = { [weak self] coord, speedMps, date in
+            guard let self, self.isSimulating4x else { return }
+            self.feedEngine(coordinate: coord, speedMps: speedMps, accuracy: 5.0, timestamp: date)
+        }
+
+        simulator.onFinished = { [weak self] in
+            guard let self else { return }
+            if let route = self.activeRoute, self.engine?.hasArrived == false {
+                let arrivedPayload = BandNotificationFormatter.format(
+                    event: .arrived(destinationName: route.destinationName, onRoad: route.steps.last?.roadName),
+                    settings: self.settings
+                )
+                self.deliverToBandAndVoice(arrivedPayload)
+            }
+            self.stopNavigation(clearAlerts: false)
+        }
+
+        remoteControl.onNextPressed = { [weak self] in
+            self?.resendCurrentAlertToBand()
+        }
+        remoteControl.onPreviousPressed = { [weak self] in
+            self?.triggerManualReroute()
+        }
+        remoteControl.onPlayPausePressed = { [weak self] in
+            guard let self else { return }
+            self.settings.voiceMode = (self.settings.voiceMode == .off) ? .headphonesOnly : .off
+            let msg = self.settings.voiceMode == .off ? "Đã tắt giọng nói" : "Đã bật giọng nói tai nghe"
+            let feedback = BandAlertPayload(title: "🎧 GIỌNG NÓI", body: msg, speechText: msg)
+            self.notifier.send(feedback)
+        }
+    }
+
+    private func feedEngine(coordinate: Coordinate, speedMps: Double, accuracy: Double, timestamp: Date) {
+        guard let engine, let route = activeRoute else { return }
+        liveCoordinate = coordinate
+        let tick = engine.processLocation(
+            coordinate,
+            speedMetersPerSecond: speedMps,
+            horizontalAccuracy: accuracy,
+            timestamp: timestamp
+        )
+        activeSnapshot = tick.snapshot
+
+        // Update Lock Screen info periodically if Remote Control is enabled
+        if remoteControl.isActive && timestamp.timeIntervalSince(lastLockScreenUpdateDate) >= 2.0 {
+            lastLockScreenUpdateDate = timestamp
+            let preview = BandNotificationFormatter.formatOnDemand(snapshot: tick.snapshot, settings: settings)
+            remoteControl.updateLockScreenInfo(
+                title: preview.title,
+                subtitle: tick.snapshot.toRoadName ?? route.destinationName
+            )
+        }
+
+        for event in tick.events {
+            handleEngineEvent(event, route: route)
+        }
+    }
+
+    private func handleEngineEvent(_ event: NavigationEvent, route: NavigationRoute) {
+        let payload = BandNotificationFormatter.format(event: event, settings: settings)
+        deliverToBandAndVoice(payload)
+
+        switch event {
+        case .rerouteRequested(let fromCoord):
+            performReroute(
+                from: fromCoord,
+                destinationName: route.destinationName,
+                destinationAddress: route.destinationAddress,
+                destinationCoord: route.destinationCoordinate
+            )
+        case .arrived, .idleAutoStopped:
+            // Keep screen on Home after short pause so user sees completion cleanly
+            Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self.stopNavigation(clearAlerts: false)
+            }
+        default:
+            break
+        }
+    }
+
+    private func performReroute(
+        from origin: Coordinate,
+        destinationName: String,
+        destinationAddress: String?,
+        destinationCoord: Coordinate
+    ) {
+        guard !isRerouting else { return }
+        isRerouting = true
+
+        Task {
+            do {
+                let dest = ResolvedDestination(
+                    name: destinationName,
+                    address: destinationAddress ?? "",
+                    coordinate: destinationCoord
+                )
+                let outcome = try await routingService.computeRoutes(from: origin, to: dest, settings: settings)
+                googleQuota = store.loadGoogleQuota()
+                if let newRoute = outcome.routes.first {
+                    activeRoute = newRoute
+                    engine?.updateRoute(newRoute, now: Date())
+                    let snap = engine?.startSnapshot()
+                    activeSnapshot = snap
+                    if let snap {
+                        let updatedPayload = BandNotificationFormatter.format(event: .started(snap), settings: settings)
+                        deliverToBandAndVoice(updatedPayload)
+                    }
+                }
+            } catch {
+                let errPayload = BandNotificationFormatter.formatRerouteNetworkError()
+                deliverToBandAndVoice(errPayload)
+            }
+            isRerouting = false
+        }
+    }
+
+    private func deliverToBandAndVoice(_ payload: BandAlertPayload) {
+        lastBandPayload = payload
+        notifier.send(payload)
+        voiceCoach.speak(
+            payload.speechText,
+            mode: settings.voiceMode,
+            remoteControlActive: remoteControl.isActive
+        )
+    }
+
+    private func startGPSWatchdog() {
+        stopGPSWatchdog()
+        gpsWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let engine = self.engine, let route = self.activeRoute else { return }
+                if let event = engine.checkGPSWatchdog(now: Date()) {
+                    self.handleEngineEvent(event, route: route)
+                }
+            }
+        }
+    }
+
+    private func stopGPSWatchdog() {
+        gpsWatchdogTimer?.invalidate()
+        gpsWatchdogTimer = nil
+    }
+
+    private func showToast(_ text: String) {
+        toastMessage = text
+        Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if self.toastMessage == text {
+                self.toastMessage = nil
+            }
+        }
+    }
+}

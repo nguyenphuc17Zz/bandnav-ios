@@ -1,0 +1,61 @@
+# Generated with XcodeGen (`xcodegen generate`).
+# Single-target iOS 17+ app (1 App ID, no App Extensions, no App Groups)
+# for effortless sideloading with a free Apple ID via Sideloadly or SideStore.
+
+name: BandNav
+options:
+  bundleIdPrefix: com.bandnav
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ${BANDNAV_TEAM_ID}
+    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.0"
+
+targets:
+  BandNav:
+    type: application
+    platform: iOS
+    sources:
+      - path: BandNav/Sources
+      - path: BandNav/Resources
+        excludes:
+          - "Info.plist"
+    info:
+      path: BandNav/Resources/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: vi
+        CFBundleDisplayName: BandNav
+        CFBundleName: BandNav
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen:
+          UIColorName: ""
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - location
+          - audio
+        NSLocationWhenInUseUsageDescription: BandNav cần quyền vị trí để tính lộ trình và dẫn đường từng khúc cua.
+        NSLocationAlwaysAndWhenInUseUsageDescription: BandNav cần quyền vị trí ở chế độ nền (Luôn luôn) để tiếp tục đo khoảng cách và bắn thông báo rung lên Huawei Band 11 Pro khi bạn khóa màn hình iPhone bỏ túi quần.
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: BandNavURLScheme
+            CFBundleURLSchemes:
+              - bandnav
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ${BANDNAV_BUNDLE_ID}
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GENERATE_INFOPLIST_FILE: NO
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO

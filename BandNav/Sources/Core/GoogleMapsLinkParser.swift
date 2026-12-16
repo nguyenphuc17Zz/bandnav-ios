@@ -1,0 +1,220 @@
+import Foundation
+
+/// Result of parsing a Google Maps URL, shared multi-line text, or raw coordinates.
+public enum ParsedMapTarget: Equatable, Sendable {
+    case coordinate(Coordinate, label: String?)
+    case needsRedirect(URL, fallbackLabel: String?)
+    case searchQuery(String)
+}
+
+public enum GoogleMapsLinkParser {
+
+    /// Extract the first HTTP/HTTPS URL embedded inside arbitrary shared text (e.g., from Google Maps or Zalo).
+    public static func extractFirstURL(from input: String) -> URL? {
+        let pattern = #"https?://[^\s<>"]+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        guard let match = regex.firstMatch(in: input, options: [], range: range),
+              let matchRange = Range(match.range, in: input) else {
+            return nil
+        }
+        let raw = String(input[matchRange]).trimmingCharacters(in: CharacterSet(charactersIn: ".,);]"))
+        return URL(string: raw)
+    }
+
+    /// True if text looks like a Google Maps link or raw `lat, lng` coordinates (useful for Clipboard pill detection).
+    public static func looksLikeMapLinkOrCoords(_ input: String) -> Bool {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count < 1200 else { return false }
+        if parseRawCoordinates(trimmed) != nil { return true }
+        if let url = extractFirstURL(from: trimmed), let host = url.host?.lowercased() {
+            return host.contains("maps.app.goo.gl") ||
+                host.contains("goo.gl") ||
+                host.contains("google.com") ||
+                host.contains("google.com.vn") ||
+                host.contains("maps.apple.com") ||
+                host == "g.co"
+        }
+        return false
+    }
+
+    /// Parse raw shared text or a resolved URL into coordinates, redirect request, or search query.
+    public static func parse(input: String, afterRedirect: Bool = false) -> ParsedMapTarget {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .searchQuery("") }
+
+        // 1. Direct "lat, lng" input
+        if let direct = parseRawCoordinates(trimmed) {
+            return .coordinate(direct, label: nil)
+        }
+
+        let fallbackLabel = extractFallbackLabel(from: trimmed)
+
+        // 2. Embedded URL
+        if let url = extractFirstURL(from: trimmed) {
+            if !afterRedirect && isShortRedirectURL(url) {
+                return .needsRedirect(url, fallbackLabel: fallbackLabel)
+            }
+            if let parsedFromURL = parseURL(url, fallbackLabel: fallbackLabel) {
+                return parsedFromURL
+            }
+            if let label = fallbackLabel, !label.isEmpty {
+                return .searchQuery(label)
+            }
+            return .searchQuery(trimmed)
+        }
+
+        // 3. Plain search query (place name or address)
+        return .searchQuery(trimmed)
+    }
+
+    /// Parse a full (post-redirect) Google Maps or Apple Maps URL.
+    public static func parseURL(_ url: URL, fallbackLabel: String? = nil) -> ParsedMapTarget? {
+        let full = url.absoluteString
+        let placeLabel = extractPlaceName(from: url) ?? fallbackLabel
+
+        // Priority 1: !3d<lat>!4d<lng> (true pin coordinate — takes precedence over @viewport)
+        if let pinCoord = extractDataPinCoordinate(from: full) {
+            return .coordinate(pinCoord, label: placeLabel)
+        }
+
+        // Priority 2: Explicit query parameters (q, query, destination, daddr, ll, center)
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let items = components.queryItems {
+            let coordKeys = ["q", "query", "destination", "daddr", "ll", "center"]
+            for key in coordKeys {
+                if let val = items.first(where: { $0.name.lowercased() == key })?.value {
+                    if let coord = parseRawCoordinates(val) {
+                        let explicitName = items.first(where: { $0.name.lowercased() == "name" })?.value ?? placeLabel
+                        return .coordinate(coord, label: explicitName)
+                    }
+                    // Handles "loc:10.7725,106.6980" or "10.7725,106.6980 (Ben Thanh)"
+                    if let coord = extractInlineCoordinate(from: val) {
+                        return .coordinate(coord, label: placeLabel ?? extractLabelFromCoordQuery(val))
+                    }
+                }
+            }
+        }
+
+        // Priority 3: /@<lat>,<lng> (viewport center fallback)
+        if let atCoord = extractAtCoordinate(from: full) {
+            return .coordinate(atCoord, label: placeLabel)
+        }
+
+        // Priority 4: Search query inside URL (`q=` or `/maps/place/<name>`)
+        if let label = placeLabel, !label.isEmpty {
+            return .searchQuery(label)
+        }
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let q = components.queryItems?.first(where: { ["q", "query", "destination"].contains($0.name.lowercased()) })?.value,
+           !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .searchQuery(q.replacingOccurrences(of: "+", with: " "))
+        }
+
+        return nil
+    }
+
+    // MARK: - Helpers
+
+    public static func isShortRedirectURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        if host == "maps.app.goo.gl" || host == "g.co" { return true }
+        if host == "goo.gl" && url.path.lowercased().hasPrefix("/maps") { return true }
+        return false
+    }
+
+    public static func parseRawCoordinates(_ text: String) -> Coordinate? {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+              match.numberOfRanges == 3,
+              let r1 = Range(match.range(at: 1), in: cleaned),
+              let r2 = Range(match.range(at: 2), in: cleaned),
+              let lat = Double(cleaned[r1]),
+              let lon = Double(cleaned[r2]) else {
+            return nil
+        }
+        let coord = Coordinate(latitude: lat, longitude: lon)
+        return coord.isValid ? coord : nil
+    }
+
+    private static func extractDataPinCoordinate(from urlString: String) -> Coordinate? {
+        // Matches !3d10.7725!4d106.6980 (may appear multiple times; last one is destination pin)
+        let decoded = urlString.removingPercentEncoding ?? urlString
+        let pattern = #"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let matches = regex.matches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded))
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 3,
+                  let r1 = Range(match.range(at: 1), in: decoded),
+                  let r2 = Range(match.range(at: 2), in: decoded),
+                  let lat = Double(decoded[r1]),
+                  let lon = Double(decoded[r2]) else { continue }
+            let c = Coordinate(latitude: lat, longitude: lon)
+            if c.isValid { return c }
+        }
+        return nil
+    }
+
+    private static func extractAtCoordinate(from urlString: String) -> Coordinate? {
+        let pattern = #"@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: urlString, range: NSRange(urlString.startIndex..., in: urlString)),
+              match.numberOfRanges == 3,
+              let r1 = Range(match.range(at: 1), in: urlString),
+              let r2 = Range(match.range(at: 2), in: urlString),
+              let lat = Double(urlString[r1]),
+              let lon = Double(urlString[r2]) else {
+            return nil
+        }
+        let c = Coordinate(latitude: lat, longitude: lon)
+        return c.isValid ? c : nil
+    }
+
+    private static func extractInlineCoordinate(from text: String) -> Coordinate? {
+        let pattern = #"(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges == 3,
+              let r1 = Range(match.range(at: 1), in: text),
+              let r2 = Range(match.range(at: 2), in: text),
+              let lat = Double(text[r1]),
+              let lon = Double(text[r2]) else {
+            return nil
+        }
+        let c = Coordinate(latitude: lat, longitude: lon)
+        return c.isValid ? c : nil
+    }
+
+    private static func extractLabelFromCoordQuery(_ val: String) -> String? {
+        if let start = val.firstIndex(of: "("), let end = val.lastIndex(of: ")"), start < end {
+            let inner = String(val[val.index(after: start)..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return inner.isEmpty ? nil : inner
+        }
+        return nil
+    }
+
+    private static func extractPlaceName(from url: URL) -> String? {
+        let path = url.path
+        guard let placeRange = path.range(of: "/place/") else { return nil }
+        let after = path[placeRange.upperBound...]
+        let segment = after.split(separator: "/").first.map(String.init) ?? ""
+        let decoded = segment
+            .replacingOccurrences(of: "+", with: " ")
+            .removingPercentEncoding ?? segment
+        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || parseRawCoordinates(trimmed) != nil { return nil }
+        return trimmed
+    }
+
+    private static func extractFallbackLabel(from text: String) -> String? {
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.lowercased().hasPrefix("http://") && !$0.lowercased().hasPrefix("https://") }
+        return lines.first
+    }
+}
