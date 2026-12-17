@@ -157,7 +157,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Checklist bắt buộc để Band 11 Pro luôn rung")
                 } footer: {
-                    Text("BandNav v1.1.0 • 3D Cockpit Edition cho Huawei Band 11 Pro")
+                    Text("BandNav v1.1.1 • 3D Cockpit Edition cho Huawei Band 11 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

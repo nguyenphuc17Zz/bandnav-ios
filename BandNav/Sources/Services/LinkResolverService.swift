@@ -3,10 +3,20 @@ import MapKit
 import CoreLocation
 
 enum DestinationSource: String, Equatable, Sendable {
-    case googleMapsPin = "Pin Google Maps"
+    case googleMapsPin = "Chuẩn ghim Google"
     case rawCoordinate = "Tọa độ trực tiếp"
-    case appleSearch = "Tìm kiếm Apple Maps"
-    case savedPlace = "Địa điểm đã lưu"
+    case appleSearch = "Khớp theo tên (Apple)"
+    case savedPlace = "Địa điểm quen"
+    case manualMapPin = "Ghim chỉnh trên bản đồ"
+
+    var isExactPin: Bool {
+        switch self {
+        case .googleMapsPin, .rawCoordinate, .savedPlace, .manualMapPin:
+            return true
+        case .appleSearch:
+            return false
+        }
+    }
 }
 
 struct ResolvedDestination: Equatable, Identifiable, Sendable {
@@ -141,7 +151,16 @@ final class LinkResolverService {
         }
     }
 
-    // MARK: - Short Link Resolution (Fast Hop-by-Hop 302 Inspection -> Full Desktop HTML -> Search)
+    /// Reverse-geocodes a user-chosen map pin into a clean `ResolvedDestination`.
+    func resolveCoordinate(
+        _ coord: Coordinate,
+        preferredLabel: String? = nil,
+        source: DestinationSource = .manualMapPin
+    ) async -> ResolvedDestination {
+        await enrichCoordinate(coord, preferredLabel: preferredLabel, source: source)
+    }
+
+    // MARK: - Short Link & FTID Resolution (302 Hop -> Fast /maps/preview/place -> Desktop HTML -> Search)
 
     private func resolveShortURL(
         _ url: URL,
@@ -150,9 +169,20 @@ final class LinkResolverService {
     ) async throws -> ResolvedDestination {
         var currentURL = url
         var bestQueryLabel = fallbackLabel
+        var discoveredFTID = GoogleMapsLinkParser.extractFTID(from: url)
+
+        // Phase 0: If the input URL itself already carries an `ftid` or `cid`, query lightweight preview directly (~150ms)
+        if let ftid = discoveredFTID,
+           let preview = await fetchPreviewPlace(ftid: ftid, near: userCoordinate) {
+            return await enrichCoordinate(
+                preview.coordinate,
+                preferredLabel: preview.cleanName ?? bestQueryLabel,
+                source: .googleMapsPin
+            )
+        }
 
         // Phase 1: Walk HTTP 301/302/307/308 redirects hop-by-hop with HEAD/no-body (~150ms, 0 KB HTML!)
-        // Immediately stop as soon as ANY hop's Location URL contains exact coordinates (`!3d!4d`, `@lat,lng`, `q=lat,lng`).
+        // Immediately stop as soon as ANY hop contains exact coordinates (`!3d!4d`, `@lat,lng`, `q=lat,lng`) OR `ftid`/`cid`.
         do {
             for _ in 0..<6 {
                 var headReq = URLRequest(url: currentURL)
@@ -165,6 +195,7 @@ final class LinkResolverService {
                    let locHeader = http.value(forHTTPHeaderField: "Location"),
                    let nextURL = URL(string: locHeader, relativeTo: currentURL)?.absoluteURL {
                     currentURL = nextURL
+
                     if let parsed = GoogleMapsLinkParser.parseURL(currentURL, fallbackLabel: bestQueryLabel) {
                         switch parsed {
                         case .coordinate(let coord, let label):
@@ -179,23 +210,33 @@ final class LinkResolverService {
                             break
                         }
                     }
+
+                    if let hopFTID = GoogleMapsLinkParser.extractFTID(from: currentURL) {
+                        discoveredFTID = hopFTID
+                        if let preview = await fetchPreviewPlace(ftid: hopFTID, near: userCoordinate) {
+                            return await enrichCoordinate(
+                                preview.coordinate,
+                                preferredLabel: preview.cleanName ?? bestQueryLabel,
+                                source: .googleMapsPin
+                            )
+                        }
+                    }
                     continue
                 }
                 break
             }
         } catch {
-            // Fall through to full GET attempt below if HEAD was rejected by a proxy/network
+            // Fall through to GET attempt below if HEAD was rejected by a proxy/network
         }
 
-        // Phase 2: If redirect hops didn't expose coordinates in the URL (e.g. `?q=...&ftid=0x...`),
-        // fetch full Desktop HTML and extract exact pin coordinates BEFORE ever touching Apple MKLocalSearch!
+        // Phase 2: Fetch Desktop HTML and extract exact pin coordinates or embedded `/maps/preview/place` link
         do {
             var getReq = URLRequest(url: currentURL)
             getReq.httpMethod = "GET"
             let (data, response) = try await desktopSession.data(for: getReq)
             let finalURL = response.url ?? currentURL
 
-            // 2a. Check if GET itself redirected to a URL with coordinates
+            // 2a. Check if GET itself redirected to a URL with coordinates or `ftid`/`cid`
             if let parsed = GoogleMapsLinkParser.parseURL(finalURL, fallbackLabel: bestQueryLabel) {
                 switch parsed {
                 case .coordinate(let coord, let label):
@@ -211,25 +252,50 @@ final class LinkResolverService {
                 }
             }
 
-            // 2b. Scan FULL Desktop HTML for exact coordinates (`!3d!4d`, `APP_INITIALIZATION_STATE`, `staticmap?center=`)
+            if let finalFTID = GoogleMapsLinkParser.extractFTID(from: finalURL),
+               finalFTID != discoveredFTID {
+                discoveredFTID = finalFTID
+                if let preview = await fetchPreviewPlace(ftid: finalFTID, near: userCoordinate) {
+                    return await enrichCoordinate(
+                        preview.coordinate,
+                        preferredLabel: preview.cleanName ?? bestQueryLabel,
+                        source: .googleMapsPin
+                    )
+                }
+            }
+
+            // 2b. Scan Desktop HTML strictly for real pins (NEVER bare IP-geolocated `staticmap?center=`)
             if let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                 let ogTitle = extractOGTitle(from: html)
-                if let embedded = GoogleMapsLinkParser.extractCoordinateFromHTML(html) {
+
+                if let embeddedCoord = GoogleMapsLinkParser.extractCoordinateFromHTML(html) {
                     return await enrichCoordinate(
-                        embedded,
+                        embeddedCoord,
                         preferredLabel: bestQueryLabel ?? ogTitle,
                         source: .googleMapsPin
                     )
                 }
+
+                // 2c. If HTML embeds a `/maps/preview/place?...` preload link, fetch that ~15-25 KB JSON!
+                if let previewURL = GoogleMapsLinkParser.extractEmbeddedPreviewPlaceURL(from: html),
+                   let preview = await fetchPreviewPlace(url: previewURL, expectedFTID: discoveredFTID) {
+                    return await enrichCoordinate(
+                        preview.coordinate,
+                        preferredLabel: preview.cleanName ?? bestQueryLabel ?? ogTitle,
+                        source: .googleMapsPin
+                    )
+                }
+
                 if bestQueryLabel == nil, let ogTitle {
                     bestQueryLabel = ogTitle
                 }
             }
 
-            // 3. Last resort only when Google gave no coordinates anywhere: search by place name near user
+            // Phase 3: Last resort only when Google gave no coordinates anywhere -> honest Apple Search fallback
             if let query = bestQueryLabel, !query.isEmpty {
-                let results = try await searchPlaces(query: query, near: userCoordinate, limit: 1)
-                if let first = results.first { return first }
+                if let fallback = try await searchPlaceWithAddressFallback(query: query, near: userCoordinate) {
+                    return fallback
+                }
             }
 
             throw LinkResolverError.notFound(bestQueryLabel ?? url.absoluteString)
@@ -237,11 +303,48 @@ final class LinkResolverService {
             throw error
         } catch {
             if let query = bestQueryLabel, !query.isEmpty,
-               let first = try? await searchPlaces(query: query, near: userCoordinate, limit: 1).first {
-                return first
+               let fallback = try? await searchPlaceWithAddressFallback(query: query, near: userCoordinate) {
+                return fallback
             }
             throw LinkResolverError.redirectFailed(error.localizedDescription)
         }
+    }
+
+    private func fetchPreviewPlace(ftid: String, near userCoordinate: Coordinate?) async -> (coordinate: Coordinate, cleanName: String?)? {
+        guard let previewURL = GoogleMapsLinkParser.buildPreviewPlaceURL(ftid: ftid, near: userCoordinate) else {
+            return nil
+        }
+        return await fetchPreviewPlace(url: previewURL, expectedFTID: ftid)
+    }
+
+    private func fetchPreviewPlace(url: URL, expectedFTID: String?) async -> (coordinate: Coordinate, cleanName: String?)? {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        guard let (data, resp) = try? await desktopSession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let payload = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return nil
+        }
+        return GoogleMapsLinkParser.extractPlaceFromPreviewPayload(payload, expectedFTID: expectedFTID)
+    }
+
+    private func searchPlaceWithAddressFallback(query: String, near userCoordinate: Coordinate?) async throws -> ResolvedDestination? {
+        if let first = try? await searchPlaces(query: query, near: userCoordinate, limit: 1).first {
+            return first
+        }
+        // If full "Shop Name, Street Address..." missed, retry with the street address part after the first comma
+        let split = GoogleMapsLinkParser.splitCleanNameAndAddress(rawName: query, fallbackAddress: "")
+        if !split.address.isEmpty, split.address != query,
+           let byAddress = try? await searchPlaces(query: split.address, near: userCoordinate, limit: 1).first {
+            return ResolvedDestination(
+                name: split.name,
+                address: byAddress.address.isEmpty ? split.address : byAddress.address,
+                coordinate: byAddress.coordinate,
+                source: .appleSearch
+            )
+        }
+        return nil
     }
 
     private func extractOGTitle(from html: String) -> String? {
@@ -275,14 +378,27 @@ final class LinkResolverService {
         let clLocation = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
         let geocoder = CLGeocoder()
         if let placemark = try? await geocoder.reverseGeocodeLocation(clLocation).first {
-            let address = formatCLPlacemarkAddress(placemark)
-            let name = preferredLabel ?? placemark.name ?? address
-            return ResolvedDestination(name: name, address: address, coordinate: coord, source: source)
+            let reverseAddress = formatCLPlacemarkAddress(placemark)
+            let rawName = preferredLabel ?? placemark.name ?? reverseAddress
+            let split = GoogleMapsLinkParser.splitCleanNameAndAddress(
+                rawName: rawName,
+                fallbackAddress: reverseAddress
+            )
+            return ResolvedDestination(
+                name: split.name.isEmpty ? "Điểm đến đã chọn" : split.name,
+                address: split.address,
+                coordinate: coord,
+                source: source
+            )
         }
         let fallbackCoords = String(format: "%.5f, %.5f", coord.latitude, coord.longitude)
+        let split = GoogleMapsLinkParser.splitCleanNameAndAddress(
+            rawName: preferredLabel ?? "Điểm đến đã chọn",
+            fallbackAddress: fallbackCoords
+        )
         return ResolvedDestination(
-            name: preferredLabel ?? "Điểm đến đã chọn",
-            address: fallbackCoords,
+            name: split.name.isEmpty ? "Điểm đến đã chọn" : split.name,
+            address: split.address,
             coordinate: coord,
             source: source
         )

@@ -58,7 +58,16 @@ public enum GoogleMapsLinkParser {
                 return .needsRedirect(url, fallbackLabel: fallbackLabel)
             }
             if let parsedFromURL = parseURL(url, fallbackLabel: fallbackLabel) {
+                if case .coordinate = parsedFromURL {
+                    return parsedFromURL
+                }
+                if !afterRedirect && extractFTID(from: url) != nil {
+                    return .needsRedirect(url, fallbackLabel: fallbackLabel)
+                }
                 return parsedFromURL
+            }
+            if !afterRedirect && extractFTID(from: url) != nil {
+                return .needsRedirect(url, fallbackLabel: fallbackLabel)
             }
             if let label = fallbackLabel, !label.isEmpty {
                 return .searchQuery(label)
@@ -197,7 +206,113 @@ public enum GoogleMapsLinkParser {
         return nil
     }
 
-    /// Extract pin coordinates from full Google Maps HTML (fallback when redirected URL only contains `?ftid=` / `?cid=`).
+    /// Extract Google Maps feature ID (`ftid=0x...:0x...`), `cid=<decimal>` (converted to `0x0:0x<hex>`), or `!1s0x...:0x...`.
+    public static func extractFTID(from url: URL) -> String? {
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let items = components.queryItems {
+            if let ftid = items.first(where: { $0.name.lowercased() == "ftid" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               isValidFTID(ftid) {
+                return ftid
+            }
+            if let cidStr = items.first(where: { $0.name.lowercased() == "cid" })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let cidVal = UInt64(cidStr), cidVal > 0 {
+                return String(format: "0x0:0x%llx", cidVal)
+            }
+        }
+
+        let decoded = url.absoluteString.removingPercentEncoding ?? url.absoluteString
+        let pattern = #"!1s(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: decoded, range: NSRange(decoded.startIndex..., in: decoded)),
+           match.numberOfRanges == 2,
+           let r = Range(match.range(at: 1), in: decoded) {
+            return String(decoded[r])
+        }
+        return nil
+    }
+
+    private static func isValidFTID(_ value: String) -> Bool {
+        let pattern = #"^0x[0-9a-fA-F]+:0x[0-9a-fA-F]+$"#
+        return (try? NSRegularExpression(pattern: pattern))?
+            .firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+    }
+
+    /// Build Google Maps lightweight preview endpoint (~15 KB JSON) for an exact `ftid` lookup.
+    public static func buildPreviewPlaceURL(ftid: String, near: Coordinate? = nil) -> URL? {
+        guard isValidFTID(ftid) else { return nil }
+        let lat = near?.latitude ?? 10.85
+        let lon = near?.longitude ?? 106.66
+        let posix = Locale(identifier: "en_US_POSIX")
+        let lonStr = String(format: "%.5f", locale: posix, lon)
+        let latStr = String(format: "%.5f", locale: posix, lat)
+        let urlString = "https://www.google.com/maps/preview/place?authuser=0&hl=vi&gl=vn&pb=!1m17!1s\(ftid)!3m12!1m3!1d3000!2d\(lonStr)!3d\(latStr)!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!4m2!3d0!4d0"
+        return URL(string: urlString)
+    }
+
+    /// Extract exact pin coordinate and clean canonical place title from Google's `/maps/preview/place` JSON payload.
+    public static func extractPlaceFromPreviewPayload(
+        _ payload: String,
+        expectedFTID: String? = nil
+    ) -> (coordinate: Coordinate, cleanName: String?)? {
+        // 1. Exact paired tuple: [null,null,10.8558125,106.6581875],"0x...:0x...","Hồ Câu Tôm 3 Anh"
+        let pairedPattern = #"\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\],"(0x[0-9a-fA-F]+:0x[0-9a-fA-F]+)","([^"\\]{1,120})""#
+        if let regex = try? NSRegularExpression(pattern: pairedPattern) {
+            let matches = regex.matches(in: payload, range: NSRange(payload.startIndex..., in: payload))
+            let expectedSuffix = expectedFTID?.split(separator: ":").last.map { String($0).lowercased() }
+
+            var firstValid: (Coordinate, String?)?
+            for match in matches {
+                guard match.numberOfRanges == 5,
+                      let rLat = Range(match.range(at: 1), in: payload),
+                      let rLon = Range(match.range(at: 2), in: payload),
+                      let rID = Range(match.range(at: 3), in: payload),
+                      let rName = Range(match.range(at: 4), in: payload),
+                      let lat = Double(payload[rLat]),
+                      let lon = Double(payload[rLon]) else { continue }
+                let coord = Coordinate(latitude: lat, longitude: lon)
+                guard coord.isValid else { continue }
+
+                let foundID = String(payload[rID]).lowercased()
+                let rawTitle = String(payload[rName]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanTitle = (!rawTitle.isEmpty && !rawTitle.lowercased().hasPrefix("0x")) ? rawTitle : nil
+
+                if let suffix = expectedSuffix, foundID.hasSuffix(":\(suffix)") {
+                    return (coord, cleanTitle)
+                }
+                if firstValid == nil {
+                    firstValid = (coord, cleanTitle)
+                }
+            }
+            if let firstValid {
+                return firstValid
+            }
+        }
+
+        // 2. Fallback: first [null,null,lat,lng] tuple in the preview payload
+        if let coord = extractNullNullCoordinate(from: payload) {
+            return (coord, nil)
+        }
+        return nil
+    }
+
+    /// Extract embedded `/maps/preview/place?...` URL from Google Maps HTML (present when URL uses `?q=...&ftid=...`).
+    public static func extractEmbeddedPreviewPlaceURL(from html: String) -> URL? {
+        let pattern = #"(/maps/preview/place\?[^"'\s<>]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              match.numberOfRanges == 2,
+              let r = Range(match.range(at: 1), in: html) else {
+            return nil
+        }
+        let unescaped = String(html[r])
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+        return URL(string: "https://www.google.com" + unescaped)
+    }
+
+    /// Extract exact pin coordinates from full Google Maps HTML (STRICT: never trusts bare IP-geolocated `staticmap?center=`).
     public static func extractCoordinateFromHTML(_ html: String) -> Coordinate? {
         // 1. Exact data pin !3d<lat>!4d<lng>
         if let pin = extractDataPinCoordinate(from: html) {
@@ -205,21 +320,13 @@ public enum GoogleMapsLinkParser {
         }
 
         // 2. Google APP_INITIALIZATION_STATE tuple: [null,null,10.8558125,106.6581875]
-        let appInitPattern = #"\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\]"#
-        if let regex = try? NSRegularExpression(pattern: appInitPattern),
-           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
-           match.numberOfRanges == 3,
-           let r1 = Range(match.range(at: 1), in: html),
-           let r2 = Range(match.range(at: 2), in: html),
-           let lat = Double(html[r1]),
-           let lon = Double(html[r2]) {
-            let c = Coordinate(latitude: lat, longitude: lon)
-            if c.isValid { return c }
+        if let coord = extractNullNullCoordinate(from: html) {
+            return coord
         }
 
-        // 3. Static map preview meta tag: staticmap?center=10.8558178%2C106.6556126
-        let centerPattern = #"center=(-?\d{1,2}\.\d+)(?:%2C|,)(-?\d{1,3}\.\d+)"#
-        if let regex = try? NSRegularExpression(pattern: centerPattern, options: [.caseInsensitive]),
+        // 3. ONLY accept staticmap if explicit `markers=` pin coordinates exist (NEVER bare `center=`, which is IP district center!)
+        let markerPattern = #"staticmap\?[^"'\s<>]*markers=[^"'\s<>]*(?:%7C|\|)(-?\d{1,2}\.\d{4,})(?:%2C|,)(-?\d{1,3}\.\d{4,})"#
+        if let regex = try? NSRegularExpression(pattern: markerPattern, options: [.caseInsensitive]),
            let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
            match.numberOfRanges == 3,
            let r1 = Range(match.range(at: 1), in: html),
@@ -231,6 +338,54 @@ public enum GoogleMapsLinkParser {
         }
 
         return nil
+    }
+
+    private static func extractNullNullCoordinate(from text: String) -> Coordinate? {
+        let pattern = #"\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges == 3,
+              let r1 = Range(match.range(at: 1), in: text),
+              let r2 = Range(match.range(at: 2), in: text),
+              let lat = Double(text[r1]),
+              let lon = Double(text[r2]) else {
+            return nil
+        }
+        let c = Coordinate(latitude: lat, longitude: lon)
+        return c.isValid ? c : nil
+    }
+
+    /// Cleanly separates a long Google Maps `?q=` string ("Hồ Câu Tôm 3 Anh, 1264/47 Đ. Lê Đức Thọ, P, An Hội Đông")
+    /// into a crisp 1-line title ("Hồ Câu Tôm 3 Anh") and clean Vietnamese address subtitle.
+    public static func splitCleanNameAndAddress(rawName: String, fallbackAddress: String) -> (name: String, address: String) {
+        let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAddr = fallbackAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard trimmedName.contains(","), trimmedName.count > 26 else {
+            return (trimmedName, trimmedAddr)
+        }
+
+        let parts = trimmedName
+            .split(separator: ",", maxSplits: 1, omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        guard parts.count == 2 else {
+            return (trimmedName, trimmedAddr)
+        }
+
+        let head = parts[0]
+        let tail = parts[1]
+            .replacingOccurrences(of: ", P, ", with: ", P. ")
+            .replacingOccurrences(of: ", Q, ", with: ", Q. ")
+
+        // Don't split if head is just a bare house number (e.g., "50, Hẻm 502...")
+        let isBareNumber = head.allSatisfy { $0.isNumber || $0 == "/" || $0 == "-" } && head.count <= 6
+        if head.count < 2 || isBareNumber {
+            return (trimmedName, trimmedAddr)
+        }
+
+        let chosenAddress = trimmedAddr.isEmpty ? tail : trimmedAddr
+        return (head, chosenAddress)
     }
 
     private static func extractPlaceName(from url: URL) -> String? {

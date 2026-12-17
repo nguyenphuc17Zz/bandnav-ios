@@ -17,6 +17,7 @@ struct HomeView: View {
     @State private var is3DMap: Bool = true
     @State private var hasCenteredOnUser: Bool = false
     @State private var isSheetExpanded: Bool = false
+    @State private var showMapPinPicker: Bool = false
     @GestureState private var sheetDragOffset: CGFloat = 0
 
     var body: some View {
@@ -145,6 +146,17 @@ struct HomeView: View {
             if count > 0 && !isSheetExpanded {
                 withAnimation(D3Spring.soft) { isSheetExpanded = true }
             }
+        }
+        .fullScreenCover(isPresented: $showMapPinPicker) {
+            D3MapPinPickerView(
+                title: "Chọn điểm trên bản đồ",
+                subtitleHint: "Kéo bản đồ đặt đầu kim vào nơi muốn đến",
+                initialCoordinate: viewModel.locationService.latestCoordinate ?? Coordinate(latitude: 10.7769, longitude: 106.7009),
+                userCoordinate: viewModel.locationService.latestCoordinate
+            ) { pickedCoord in
+                viewModel.pickMapPinDestination(coordinate: pickedCoord)
+            }
+            .preferredColorScheme(viewModel.preferredColorScheme)
         }
     }
 
@@ -452,6 +464,27 @@ struct HomeView: View {
     private func quickPOIChipsRow(palette p: D3Palette) -> some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
+                Button {
+                    D3Haptics.light()
+                    isSearchFocused = false
+                    showMapPinPicker = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("Chọn trên map")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    .foregroundStyle(p.signal)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(p.signalSubtle))
+                    .overlay(
+                        Capsule().strokeBorder(p.signal.opacity(0.26), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
                 ForEach(QuickPOICategory.allCases) { category in
                     let isSelected = viewModel.activePOICategory == category
                     Button {

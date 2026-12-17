@@ -9,6 +9,7 @@ struct RoutePreviewView: View {
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var is3DPreview: Bool = true
     @State private var showTurnList: Bool = false
+    @State private var showPinPicker: Bool = false
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
@@ -60,6 +61,9 @@ struct RoutePreviewView: View {
         .mapControls { }
         .ignoresSafeArea()
         .onAppear { fitCameraToSelectedRoute(animated: false) }
+        .onChange(of: destination.id) { _, _ in
+            fitCameraToSelectedRoute(animated: true)
+        }
         .onChange(of: viewModel.selectedRouteIndex) { _, _ in
             fitCameraToSelectedRoute(animated: true)
         }
@@ -93,6 +97,20 @@ struct RoutePreviewView: View {
                     .presentationDragIndicator(.visible)
                     .preferredColorScheme(viewModel.preferredColorScheme)
             }
+        }
+        .fullScreenCover(isPresented: $showPinPicker) {
+            D3MapPinPickerView(
+                title: "Chỉnh vị trí ghim",
+                subtitleHint: "Kéo bản đồ để căn đúng cổng nhà / đầu hẻm",
+                initialCoordinate: destination.coordinate,
+                userCoordinate: viewModel.locationService.latestCoordinate
+            ) { newCoord in
+                viewModel.pickMapPinDestination(
+                    coordinate: newCoord,
+                    keepExistingName: destination.name
+                )
+            }
+            .preferredColorScheme(viewModel.preferredColorScheme)
         }
     }
 
@@ -152,9 +170,20 @@ struct RoutePreviewView: View {
 
     private func bottomBentoDeck(palette p: D3Palette) -> some View {
         let isSaved = viewModel.isPlaceSaved(coordinate: destination.coordinate)
-        let isVerifiedPin = destination.source == .googleMapsPin || destination.source == .rawCoordinate
+        let isExactPin = destination.source.isExactPin
+        let badgeDistanceSuffix: String = {
+            guard let origin = viewModel.locationService.latestCoordinate else { return "" }
+            let d = origin.distance(to: destination.coordinate)
+            return " • Cách bạn \(BandNotificationFormatter.formatDistanceShort(d))"
+        }()
+        let badgeText: String = {
+            if isExactPin {
+                return "\(destination.source.rawValue)\(badgeDistanceSuffix)"
+            }
+            return "Khớp theo tên — kiểm tra ghim\(badgeDistanceSuffix)"
+        }()
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 11) {
             if let banner = viewModel.routingNoticeBanner {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle.fill")
@@ -172,14 +201,14 @@ struct RoutePreviewView: View {
                 )
             }
 
-            // Destination Header + 1-Tap Bookmark + Pin Badge + Turn List Button
-            VStack(alignment: .leading, spacing: 6) {
+            // Destination Header + 1-Tap Bookmark + Human-Readable Verification Badge + Quick Actions
+            VStack(alignment: .leading, spacing: 7) {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(destination.name)
                             .font(.system(size: 19, weight: .heavy))
                             .foregroundStyle(p.textPrimary)
-                            .lineLimit(2)
+                            .lineLimit(1)
 
                         if !destination.address.isEmpty {
                             Text(destination.address)
@@ -217,44 +246,68 @@ struct RoutePreviewView: View {
                     .accessibilityLabel(isSaved ? "Bỏ lưu địa điểm quen" : "Lưu vào địa điểm quen")
                 }
 
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Image(systemName: isVerifiedPin ? "checkmark.seal.fill" : "mappin.and.ellipse")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("\(destination.source.rawValue) • \(String(format: "%.4f, %.4f", destination.coordinate.latitude, destination.coordinate.longitude))")
-                            .font(.system(size: 11, weight: .bold))
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.82)
-                    }
-                    .foregroundStyle(isVerifiedPin ? p.emerald : p.textSecondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule().fill(isVerifiedPin ? p.emeraldSubtle : p.bgTray)
-                    )
+                // Clear human-readable Pin Trust Badge (Emerald when exact, Amber when approximate search)
+                HStack(spacing: 5) {
+                    Image(systemName: isExactPin ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .bold))
+                    Text(badgeText)
+                        .font(.system(size: 11, weight: .bold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.84)
+                }
+                .foregroundStyle(isExactPin ? p.emerald : p.amber)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(isExactPin ? p.emeraldSubtle : p.amberSubtle)
+                )
 
-                    Spacer(minLength: 4)
+                // Quick Utility Row: Chỉnh ghim (Grab/Be style) + Xem X bước
+                HStack(spacing: 8) {
+                    Button {
+                        D3Haptics.light()
+                        showPinPicker = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.system(size: 11, weight: .heavy))
+                            Text("Chỉnh ghim")
+                                .font(.system(size: 12, weight: .heavy))
+                        }
+                        .foregroundStyle(isExactPin ? p.textPrimary : p.amber)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule().fill(isExactPin ? p.bgTray : p.amberSubtle)
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(isExactPin ? p.borderSubtle : p.amber.opacity(0.40), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(D3TactileButtonStyle())
 
                     if let sel = viewModel.selectedCandidateRoute, !sel.steps.isEmpty {
                         Button {
                             D3Haptics.light()
                             showTurnList = true
                         } label: {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Image(systemName: "list.bullet")
-                                    .font(.system(size: 10, weight: .heavy))
-                                Text("Xem \(sel.steps.count) bước")
                                     .font(.system(size: 11, weight: .heavy))
+                                Text("Xem \(sel.steps.count) bước")
+                                    .font(.system(size: 12, weight: .heavy))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(p.signal)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
                             .background(Capsule().fill(p.signalSubtle))
                         }
                         .buttonStyle(D3TactileButtonStyle())
                     }
+
+                    Spacer(minLength: 0)
                 }
             }
 

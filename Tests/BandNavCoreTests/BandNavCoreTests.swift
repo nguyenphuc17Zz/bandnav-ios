@@ -397,4 +397,42 @@ final class BandNavCoreTests: XCTestCase {
         XCTAssertNotNil(eastSample)
         XCTAssertEqual(eastSample?.bearing ?? -1, 90.0, accuracy: 2.0)
     }
+
+    func testFTIDAndCIDExtractionPreviewParsingAndRejectBareStaticmap() {
+        // 1. iOS Google Maps Share `?q=...&ftid=0x...:0x...` triggers `.needsRedirect` and extracts exact ftid
+        let iosShareURL = URL(string: "https://maps.google.com/?q=H%E1%BB%93+C%C3%A2u+T%C3%B4m+3+Anh,+1264/47+%C4%90.+L%C3%AA+%C4%90%E1%BB%A9c+Th%E1%BB%8D&ftid=0x3175290006c3258f:0x430ea48fff2c04d1&entry=gps")!
+        XCTAssertEqual(GoogleMapsLinkParser.extractFTID(from: iosShareURL), "0x3175290006c3258f:0x430ea48fff2c04d1")
+        if case .needsRedirect = GoogleMapsLinkParser.parse(input: iosShareURL.absoluteString, afterRedirect: false) {
+            // expected
+        } else {
+            XCTFail("Expected ftid URL to require preview resolution")
+        }
+
+        // 2. `?cid=<decimal>` converts cleanly to `0x0:0x<hex>`
+        let cidURL = URL(string: "https://maps.google.com/?cid=4831980388583474385")!
+        XCTAssertEqual(GoogleMapsLinkParser.extractFTID(from: cidURL), "0x0:0x430ea48fff2c04d1")
+
+        // 3. Preview JSON extracts BOTH exact pin coord AND clean canonical place name
+        let previewSample = #")]}'\n[null,null,[null,null,10.855812499999999,106.6581875],"0x3175290006c3258f:0x430ea48fff2c04d1","Hồ Câu Tôm 3 Anh"]"#
+        let parsedPreview = GoogleMapsLinkParser.extractPlaceFromPreviewPayload(
+            previewSample,
+            expectedFTID: "0x0:0x430ea48fff2c04d1"
+        )
+        XCTAssertNotNil(parsedPreview)
+        XCTAssertEqual(parsedPreview?.coordinate.latitude ?? 0, 10.8558125, accuracy: 0.00001)
+        XCTAssertEqual(parsedPreview?.coordinate.longitude ?? 0, 106.6581875, accuracy: 0.00001)
+        XCTAssertEqual(parsedPreview?.cleanName, "Hồ Câu Tôm 3 Anh")
+
+        // 4. Bare IP-geolocated `staticmap?center=` (NO markers=) MUST BE REJECTED!
+        let poisonHTML = #"<meta content="https://maps.google.com/maps/api/staticmap?center=10.846208%2C106.66610535&amp;zoom=15&amp;size=900x900" itemprop="image">"#
+        XCTAssertNil(GoogleMapsLinkParser.extractCoordinateFromHTML(poisonHTML), "Bare staticmap?center= without markers= must NOT be trusted!")
+
+        // 5. Clean title & address splitting
+        let split = GoogleMapsLinkParser.splitCleanNameAndAddress(
+            rawName: "Hồ Câu Tôm 3 Anh, 1264/47 Đ. Lê Đức Thọ, P, An Hội Đông, Hồ Chí Minh",
+            fallbackAddress: ""
+        )
+        XCTAssertEqual(split.name, "Hồ Câu Tôm 3 Anh")
+        XCTAssertEqual(split.address, "1264/47 Đ. Lê Đức Thọ, P. An Hội Đông, Hồ Chí Minh")
+    }
 }

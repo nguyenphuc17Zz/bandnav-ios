@@ -359,6 +359,29 @@ final class NavigationViewModel: ObservableObject {
         }
     }
 
+    /// Resolves a precision pin chosen or adjusted directly on the 3D map (Grab/Be style) and computes routes.
+    func pickMapPinDestination(coordinate: Coordinate, keepExistingName: String? = nil) {
+        if activeRoute != nil {
+            stopNavigation(clearAlerts: false, returnToHome: false)
+        }
+        isComputingRoutes = true
+        routingNoticeBanner = nil
+
+        Task {
+            guard let origin = await acquireOriginCoordinate() else {
+                isComputingRoutes = false
+                errorMessage = "Chưa lấy được vị trí GPS hiện tại. Hãy bật Dịch vụ định vị cho BandNav và thử lại."
+                return
+            }
+            let dest = await linkResolver.resolveCoordinate(
+                coordinate,
+                preferredLabel: keepExistingName,
+                source: .manualMapPin
+            )
+            await computeAndShowRoutes(from: origin, to: dest, autoStart: false)
+        }
+    }
+
     func toggleQuickMotorbikeAvoidance() {
         setMotorbikeMode(!isMotorbikeMode)
     }

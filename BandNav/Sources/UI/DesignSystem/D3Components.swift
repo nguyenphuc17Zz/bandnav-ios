@@ -1,4 +1,5 @@
 import SwiftUI
+import MapKit
 
 // MARK: - Tactile Spring Button Style
 
@@ -541,5 +542,253 @@ struct TurnListSheet: View {
                 .strokeBorder(isCurrent ? p.signal : p.borderSubtle, lineWidth: isCurrent ? 1.5 : 1)
         )
         .opacity(isPast ? 0.42 : 1.0)
+    }
+}
+
+// MARK: - Grab/Be-Style Center Crosshair Pin & Precision Map Picker
+
+struct D3CenterCrosshairPin: View {
+    let accent: Color
+    let isLifted: Bool
+
+    var body: some View {
+        ZStack {
+            // Exact ground contact dot (mathematically aligned with map viewport center!)
+            Ellipse()
+                .fill(Color.black.opacity(isLifted ? 0.18 : 0.30))
+                .frame(width: isLifted ? 18 : 12, height: isLifted ? 7 : 5)
+
+            // Pin stem + circular head rising above the contact dot
+            VStack(spacing: 0) {
+                ZStack {
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 34, height: 34)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 3))
+                        .shadow(color: accent.opacity(0.38), radius: 8, y: 4)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 10, height: 10)
+                }
+
+                Capsule()
+                    .fill(Color(hex: 0x141416))
+                    .frame(width: 3, height: 16)
+            }
+            .offset(y: isLifted ? -34 : -25)
+            .scaleEffect(isLifted ? 1.06 : 1.0)
+        }
+        .animation(D3Spring.pop, value: isLifted)
+        .allowsHitTesting(false)
+    }
+}
+
+struct D3MapPinPickerView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    let title: String
+    let subtitleHint: String
+    let initialCoordinate: Coordinate
+    let userCoordinate: Coordinate?
+    let onConfirm: (Coordinate) -> Void
+
+    @State private var cameraPosition: MapCameraPosition
+    @State private var pickedCoordinate: Coordinate
+    @State private var isDraggingMap: Bool = false
+    @State private var is3DPitch: Bool = false
+
+    init(
+        title: String,
+        subtitleHint: String = "Kéo bản đồ để đặt đầu kim đúng cổng nhà hoặc đầu hẻm",
+        initialCoordinate: Coordinate,
+        userCoordinate: Coordinate?,
+        onConfirm: @escaping (Coordinate) -> Void
+    ) {
+        self.title = title
+        self.subtitleHint = subtitleHint
+        self.initialCoordinate = initialCoordinate
+        self.userCoordinate = userCoordinate
+        self.onConfirm = onConfirm
+        let initCam = MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(
+                latitude: initialCoordinate.latitude,
+                longitude: initialCoordinate.longitude
+            ),
+            distance: 300,
+            heading: 0,
+            pitch: 0
+        )
+        _cameraPosition = State(initialValue: .camera(initCam))
+        _pickedCoordinate = State(initialValue: initialCoordinate)
+    }
+
+    var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+
+        VStack(spacing: 0) {
+            // Crisp Header Bar
+            HStack(spacing: 12) {
+                Button {
+                    D3Haptics.light()
+                    dismiss()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .heavy))
+                        Text("Hủy")
+                            .font(.system(size: 14, weight: .bold))
+                    }
+                    .foregroundStyle(p.textPrimary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(p.bgTray))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Spacer()
+
+                Text(title)
+                    .font(.system(size: 16, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+
+                Spacer()
+
+                // Balance spacing on trailing side
+                Button {
+                    D3Haptics.light()
+                    is3DPitch.toggle()
+                    let cam = MapCamera(
+                        centerCoordinate: CLLocationCoordinate2D(
+                            latitude: pickedCoordinate.latitude,
+                            longitude: pickedCoordinate.longitude
+                        ),
+                        distance: 300,
+                        heading: 0,
+                        pitch: is3DPitch ? 45 : 0
+                    )
+                    withAnimation(D3Spring.soft) {
+                        cameraPosition = .camera(cam)
+                    }
+                } label: {
+                    Text(is3DPitch ? "3D" : "2D")
+                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                        .foregroundStyle(is3DPitch ? p.signal : p.textPrimary)
+                        .frame(width: 44, height: 34)
+                        .background(Capsule().fill(p.bgTray))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(p.bgCard)
+            .overlay(alignment: .bottom) {
+                Divider().overlay(p.borderSubtle)
+            }
+
+            // Full unobstructed Map rectangle -> center of overlay == exact camera.centerCoordinate!
+            Map(position: $cameraPosition) {
+                if let user = userCoordinate {
+                    Annotation("", coordinate: CLLocationCoordinate2D(latitude: user.latitude, longitude: user.longitude)) {
+                        RadarPulseMarker(accent: p.signal, isNavigatingChevron: false)
+                    }
+                }
+            }
+            .mapStyle(.standard(elevation: .realistic))
+            .mapControls { }
+            .onMapCameraChange(frequency: .continuous) { context in
+                let c = context.camera.centerCoordinate
+                pickedCoordinate = Coordinate(latitude: c.latitude, longitude: c.longitude)
+                if !isDraggingMap {
+                    isDraggingMap = true
+                }
+            }
+            .onMapCameraChange(frequency: .onEnd) { context in
+                let c = context.camera.centerCoordinate
+                pickedCoordinate = Coordinate(latitude: c.latitude, longitude: c.longitude)
+                if isDraggingMap {
+                    isDraggingMap = false
+                    D3Haptics.light()
+                }
+            }
+            .overlay(alignment: .center) {
+                D3CenterCrosshairPin(accent: p.rose, isLifted: isDraggingMap)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let user = userCoordinate {
+                    D3MapCircleButton(systemImage: "location.fill", tint: p.signal) {
+                        let cam = MapCamera(
+                            centerCoordinate: CLLocationCoordinate2D(latitude: user.latitude, longitude: user.longitude),
+                            distance: 300,
+                            heading: 0,
+                            pitch: is3DPitch ? 45 : 0
+                        )
+                        withAnimation(D3Spring.soft) {
+                            cameraPosition = .camera(cam)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+
+            // Bottom Confirm Deck
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                            .fill(p.roseSubtle)
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.system(size: 17, weight: .heavy))
+                            .foregroundStyle(p.rose)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isDraggingMap ? "Đang di chuyển ghim…" : subtitleHint)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(p.textPrimary)
+                            .lineLimit(2)
+
+                        if let user = userCoordinate {
+                            let dist = user.distance(to: pickedCoordinate)
+                            Text("Cách vị trí bạn: \(BandNotificationFormatter.formatDistanceShort(dist))")
+                                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(p.emerald)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                Button {
+                    D3Haptics.success()
+                    onConfirm(pickedCoordinate)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 16, weight: .bold))
+                        Text("Xác nhận vị trí này")
+                            .font(.system(size: 15, weight: .heavy))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(
+                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                            .fill(p.signal)
+                    )
+                    .shadow(color: p.signal.opacity(0.30), radius: 12, y: 5)
+                }
+                .buttonStyle(D3TactileButtonStyle())
+            }
+            .padding(16)
+            .background(p.bgCard.ignoresSafeArea(edges: .bottom))
+            .overlay(alignment: .top) {
+                Divider().overlay(p.borderSubtle)
+            }
+        }
+        .background(p.bgCanvas.ignoresSafeArea())
     }
 }
