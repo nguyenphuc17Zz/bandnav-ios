@@ -499,7 +499,7 @@ public struct NavSettings: Codable, Equatable, Sendable {
     public var voiceMode: VoiceMode = .headphonesOnly
     public var bandRemoteControlEnabled: Bool = false
     public var instantStartForSavedPlaces: Bool = false
-    public var appearance: AppAppearance = .system
+    public var appearance: AppAppearance = .light
     public var googleMonthlySoftCap: Int = 850
 
     public init() {}

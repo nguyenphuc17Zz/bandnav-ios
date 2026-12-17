@@ -17,7 +17,7 @@ final class RouteSimulatorService: ObservableObject {
     private let speedMultiplier: Double = 4.0
     private let tickIntervalSeconds: TimeInterval = 0.5
 
-    var onSimulatedFix: ((Coordinate, Double, Date) -> Void)?
+    var onSimulatedFix: ((Coordinate, Double, Double, Date) -> Void)?
     var onFinished: (() -> Void)?
 
     func start(route: NavigationRoute) {
@@ -32,7 +32,7 @@ final class RouteSimulatorService: ObservableObject {
 
         // Emit initial position immediately
         if let first = PolylineDecoder.coordinate(atDistance: 0, along: poly) {
-            onSimulatedFix?(first.coordinate, reportedSpeedMps, Date())
+            onSimulatedFix?(first.coordinate, reportedSpeedMps, first.bearing, Date())
         }
 
         timer = Timer.scheduledTimer(withTimeInterval: tickIntervalSeconds, repeats: true) { [weak self] _ in
@@ -55,7 +55,7 @@ final class RouteSimulatorService: ObservableObject {
 
         let clamped = min(traversedMeters, totalLength)
         if let sample = PolylineDecoder.coordinate(atDistance: clamped, along: polyline) {
-            onSimulatedFix?(sample.coordinate, reportedSpeedMps, Date())
+            onSimulatedFix?(sample.coordinate, reportedSpeedMps, sample.bearing, Date())
         }
 
         if traversedMeters >= totalLength {

@@ -3,8 +3,11 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var viewModel: NavigationViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+
         NavigationStack {
             Form {
                 // 1. Routing Engine & Google Routes API Key
@@ -26,11 +29,11 @@ struct SettingsView: View {
                             Text("Lượt Google Xe máy tháng này")
                             Spacer()
                             Text("\(used) / \(cap)")
-                                .font(.subheadline.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(used >= cap ? .red : .blue)
+                                .font(.subheadline.monospacedDigit().weight(.bold))
+                                .foregroundStyle(used >= cap ? p.rose : p.signal)
                         }
                         ProgressView(value: Double(min(used, cap)), total: Double(max(1, cap)))
-                            .tint(used >= cap ? .red : .blue)
+                            .tint(used >= cap ? p.rose : p.signal)
                         Text("Chạm trần an toàn \(cap) lượt sẽ tự chuyển mượt sang Apple MapKit miễn phí (tự reset đầu tháng mới).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -89,18 +92,21 @@ struct SettingsView: View {
                 // 4. Quick Band Tests
                 Section {
                     Button {
+                        D3Haptics.light()
                         viewModel.triggerTestBuzz(doublePulseSample: false)
                     } label: {
                         Label("Test rung 1 nhịp Quẹo phải (sau 3s)", systemImage: "applewatch.radiowaves.left.and.right")
                     }
 
                     Button {
+                        D3Haptics.light()
                         viewModel.triggerTestBuzz(doublePulseSample: true)
                     } label: {
                         Label("Test rung 2 nhịp Quẹo trái (sau 3s)", systemImage: "waveform.path")
                     }
 
                     Button {
+                        D3Haptics.light()
                         viewModel.triggerFontTest()
                     } label: {
                         Label("Test bộ ký tự trên Band (sau 3s)", systemImage: "textformat")
@@ -123,8 +129,8 @@ struct SettingsView: View {
                         Text("Trạng thái tai nghe")
                         Spacer()
                         Text(viewModel.voiceCoach.isHeadphoneConnected ? "Đã kết nối" : "Chưa nối tai nghe")
-                            .font(.subheadline)
-                            .foregroundStyle(viewModel.voiceCoach.isHeadphoneConnected ? .green : .secondary)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(viewModel.voiceCoach.isHeadphoneConnected ? p.emerald : .secondary)
                     }
 
                     Toggle("Chạm Địa điểm đã lưu là chạy ngay", isOn: $viewModel.settings.instantStartForSavedPlaces)
@@ -150,27 +156,35 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                 } header: {
                     Text("Checklist bắt buộc để Band 11 Pro luôn rung")
+                } footer: {
+                    Text("BandNav v1.1.0 • 3D Cockpit Edition cho Huawei Band 11 Pro")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 8)
                 }
             }
+            .tint(p.signal)
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { dismiss() }
+                        .fontWeight(.bold)
                 }
             }
             .overlay(alignment: .bottom) {
                 if let toast = viewModel.toastMessage {
                     Text(toast)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(p.inkText)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(Color.blue.gradient, in: Capsule())
-                        .shadow(radius: 6)
+                        .background(Capsule().fill(p.inkFill))
+                        .shadow(color: p.shadowColor, radius: 12, y: 4)
                         .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .animation(D3Spring.soft, value: viewModel.toastMessage)
         }
     }
 }

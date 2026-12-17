@@ -28,6 +28,7 @@ final class NavigationViewModel: ObservableObject {
 
     @Published var searchQuery: String = ""
     @Published private(set) var searchResults: [ResolvedDestination] = []
+    @Published private(set) var activePOICategory: QuickPOICategory?
     @Published private(set) var isSearching: Bool = false
     @Published private(set) var isComputingRoutes: Bool = false
     @Published private(set) var hasClipboardURLHint: Bool = false
@@ -40,6 +41,8 @@ final class NavigationViewModel: ObservableObject {
     @Published private(set) var activeRoute: NavigationRoute?
     @Published private(set) var activeSnapshot: NavigationSnapshot?
     @Published private(set) var liveCoordinate: Coordinate?
+    @Published private(set) var liveHeading: Double = 0
+    @Published private(set) var bandPulseTick: Int = 0
     @Published private(set) var lastBandPayload: BandAlertPayload?
     @Published private(set) var isSimulating4x: Bool = false
     @Published private(set) var isRerouting: Bool = false
@@ -99,6 +102,14 @@ final class NavigationViewModel: ObservableObject {
         case .light: return .light
         case .dark: return .dark
         }
+    }
+
+    var isMotorbikeMode: Bool {
+        settings.avoidHighways && settings.avoidTolls
+    }
+
+    func toggleAppearanceQuick(currentScheme: ColorScheme) {
+        settings.appearance = (currentScheme == .light) ? .dark : .light
     }
 
     var selectedCandidateRoute: NavigationRoute? {
@@ -188,6 +199,9 @@ final class NavigationViewModel: ObservableObject {
     func onSearchQueryChanged(_ newValue: String) {
         searchDebounceTask?.cancel()
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let activePOI = activePOICategory, trimmed != activePOI.label {
+            activePOICategory = nil
+        }
         guard trimmed.count >= 2 else {
             searchResults = []
             isSearching = false
@@ -219,39 +233,89 @@ final class NavigationViewModel: ObservableObject {
         }
     }
 
+    func searchQuickPOI(_ category: QuickPOICategory) {
+        searchDebounceTask?.cancel()
+        if activePOICategory == category && !searchResults.isEmpty {
+            activePOICategory = nil
+            searchQuery = ""
+            searchResults = []
+            return
+        }
+        activePOICategory = category
+        searchQuery = category.label
+        isSearching = true
+
+        searchDebounceTask = Task {
+            let origin = locationService.latestCoordinate ?? await locationService.acquireQuickFix(timeoutSeconds: 3.0)
+            guard !Task.isCancelled else { return }
+            do {
+                let items = try await linkResolver.searchPlaces(
+                    query: category.searchQuery,
+                    near: origin,
+                    limit: 6
+                )
+                guard !Task.isCancelled else { return }
+                searchResults = items
+                if items.isEmpty {
+                    showToast("Không tìm thấy \(category.label.lowercased()) gần vị trí của bạn.")
+                }
+            } catch {
+                if !Task.isCancelled {
+                    searchResults = []
+                    showToast("Không tải được danh sách \(category.label.lowercased()).")
+                }
+            }
+            isSearching = false
+        }
+    }
+
+    func clearSearch() {
+        searchDebounceTask?.cancel()
+        activePOICategory = nil
+        searchQuery = ""
+        searchResults = []
+        isSearching = false
+    }
+
     func submitSearchBar() {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        activePOICategory = nil
         searchResults = []
         resolveAndPreview(input: trimmed, autoStartIfAllowed: false)
     }
 
     func selectSearchResult(_ destination: ResolvedDestination) {
+        activePOICategory = nil
         searchQuery = ""
         searchResults = []
         loadRoutePreview(to: destination, autoStart: false)
     }
 
     func selectSavedPlace(_ place: SavedPlace) {
-        let dest = ResolvedDestination(name: place.name, address: place.address, coordinate: place.coordinate)
+        let dest = ResolvedDestination(name: place.name, address: place.address, coordinate: place.coordinate, source: .savedPlace)
         loadRoutePreview(to: dest, autoStart: settings.instantStartForSavedPlaces)
     }
 
     func selectRecentDestination(_ recent: RecentDestination) {
-        let dest = ResolvedDestination(name: recent.name, address: recent.address, coordinate: recent.coordinate)
+        let dest = ResolvedDestination(name: recent.name, address: recent.address, coordinate: recent.coordinate, source: .googleMapsPin)
         loadRoutePreview(to: dest, autoStart: false)
     }
 
     func resolveAndPreview(input: String, autoStartIfAllowed: Bool) {
         if activeRoute != nil {
-            stopNavigation(clearAlerts: false)
+            stopNavigation(clearAlerts: false, returnToHome: false)
         }
         isComputingRoutes = true
         routingNoticeBanner = nil
 
         Task {
             do {
-                let origin = await acquireOriginCoordinate()
+                guard let origin = await acquireOriginCoordinate() else {
+                    isComputingRoutes = false
+                    errorMessage = "Chưa lấy được vị trí GPS hiện tại. Hãy bật Dịch vụ định vị cho BandNav và thử lại."
+                    return
+                }
                 let destination = try await linkResolver.resolve(input: input, near: origin)
                 await computeAndShowRoutes(from: origin, to: destination, autoStart: autoStartIfAllowed)
             } catch {
@@ -263,21 +327,29 @@ final class NavigationViewModel: ObservableObject {
 
     func loadRoutePreview(to destination: ResolvedDestination, autoStart: Bool) {
         if activeRoute != nil {
-            stopNavigation(clearAlerts: false)
+            stopNavigation(clearAlerts: false, returnToHome: false)
         }
         isComputingRoutes = true
         routingNoticeBanner = nil
 
         Task {
-            let origin = await acquireOriginCoordinate()
+            guard let origin = await acquireOriginCoordinate() else {
+                isComputingRoutes = false
+                errorMessage = "Chưa lấy được vị trí GPS hiện tại. Hãy bật Dịch vụ định vị cho BandNav và thử lại."
+                return
+            }
             await computeAndShowRoutes(from: origin, to: destination, autoStart: autoStart)
         }
     }
 
     func toggleQuickMotorbikeAvoidance() {
-        let currentlyMotorbikeSafe = settings.avoidHighways && settings.avoidTolls
-        settings.avoidHighways = !currentlyMotorbikeSafe
-        settings.avoidTolls = !currentlyMotorbikeSafe
+        setMotorbikeMode(!isMotorbikeMode)
+    }
+
+    func setMotorbikeMode(_ motorbike: Bool) {
+        guard isMotorbikeMode != motorbike else { return }
+        settings.avoidHighways = motorbike
+        settings.avoidTolls = motorbike
         if let dest = previewDestination {
             loadRoutePreview(to: dest, autoStart: false)
         }
@@ -321,21 +393,9 @@ final class NavigationViewModel: ObservableObject {
         }
     }
 
-    /// Gets current GPS fix, or waits briefly (~2s) for a fix, falling back to HCMC center only if GPS unavailable.
-    private func acquireOriginCoordinate() async -> Coordinate {
-        if let existing = locationService.latestCoordinate {
-            return existing
-        }
-        locationService.requestPermission()
-        locationService.requestOneShotFix()
-        for _ in 0..<10 {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            if let loc = locationService.latestCoordinate {
-                return loc
-            }
-        }
-        // Fallback coordinate (HCMC District 1) if simulator/GPS permission denied
-        return Coordinate(latitude: 10.7769, longitude: 106.7009)
+    /// Acquires real GPS fix quickly (up to 5s via active updates) — never silently falls back to a fake city center.
+    private func acquireOriginCoordinate() async -> Coordinate? {
+        return await locationService.acquireQuickFix(timeoutSeconds: 5.0)
     }
 
     // MARK: - Active Navigation Lifecycle
@@ -365,6 +425,11 @@ final class NavigationViewModel: ObservableObject {
         let initialSnap = navEngine.startSnapshot()
         self.activeSnapshot = initialSnap
         self.liveCoordinate = route.steps.first?.startCoordinate ?? locationService.latestCoordinate
+        if route.polyline.count >= 2 {
+            self.liveHeading = route.polyline[0].bearing(to: route.polyline[1])
+        } else {
+            self.liveHeading = locationService.latestHeading
+        }
 
         if settings.bandRemoteControlEnabled {
             let initialPayload = BandNotificationFormatter.formatOnDemand(snapshot: initialSnap, settings: settings)
@@ -435,7 +500,9 @@ final class NavigationViewModel: ObservableObject {
 
         let resolved: ResolvedDestination
         if useCurrentLocation {
-            let coord = await acquireOriginCoordinate()
+            guard let coord = await acquireOriginCoordinate() else {
+                throw LinkResolverError.notFound("Vị trí GPS hiện tại")
+            }
             resolved = try await linkResolver.resolve(
                 input: "\(coord.latitude), \(coord.longitude)",
                 near: coord
@@ -496,6 +563,9 @@ final class NavigationViewModel: ObservableObject {
         locationService.onLocationUpdate = { [weak self] location in
             guard let self, !self.isSimulating4x else { return }
             let coord = Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
+            if location.course >= 0 {
+                self.liveHeading = location.course
+            }
             self.feedEngine(
                 coordinate: coord,
                 speedMps: location.speed,
@@ -504,8 +574,9 @@ final class NavigationViewModel: ObservableObject {
             )
         }
 
-        simulator.onSimulatedFix = { [weak self] coord, speedMps, date in
+        simulator.onSimulatedFix = { [weak self] coord, speedMps, bearing, date in
             guard let self, self.isSimulating4x else { return }
+            self.liveHeading = bearing
             self.feedEngine(coordinate: coord, speedMps: speedMps, accuracy: 5.0, timestamp: date)
         }
 
@@ -623,6 +694,7 @@ final class NavigationViewModel: ObservableObject {
 
     private func deliverToBandAndVoice(_ payload: BandAlertPayload) {
         lastBandPayload = payload
+        bandPulseTick += 1
         notifier.send(payload)
         voiceCoach.speak(
             payload.speechText,

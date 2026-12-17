@@ -197,14 +197,52 @@ public enum GoogleMapsLinkParser {
         return nil
     }
 
+    /// Extract pin coordinates from full Google Maps HTML (fallback when redirected URL only contains `?ftid=` / `?cid=`).
+    public static func extractCoordinateFromHTML(_ html: String) -> Coordinate? {
+        // 1. Exact data pin !3d<lat>!4d<lng>
+        if let pin = extractDataPinCoordinate(from: html) {
+            return pin
+        }
+
+        // 2. Google APP_INITIALIZATION_STATE tuple: [null,null,10.8558125,106.6581875]
+        let appInitPattern = #"\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\]"#
+        if let regex = try? NSRegularExpression(pattern: appInitPattern),
+           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           match.numberOfRanges == 3,
+           let r1 = Range(match.range(at: 1), in: html),
+           let r2 = Range(match.range(at: 2), in: html),
+           let lat = Double(html[r1]),
+           let lon = Double(html[r2]) {
+            let c = Coordinate(latitude: lat, longitude: lon)
+            if c.isValid { return c }
+        }
+
+        // 3. Static map preview meta tag: staticmap?center=10.8558178%2C106.6556126
+        let centerPattern = #"center=(-?\d{1,2}\.\d+)(?:%2C|,)(-?\d{1,3}\.\d+)"#
+        if let regex = try? NSRegularExpression(pattern: centerPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+           match.numberOfRanges == 3,
+           let r1 = Range(match.range(at: 1), in: html),
+           let r2 = Range(match.range(at: 2), in: html),
+           let lat = Double(html[r1]),
+           let lon = Double(html[r2]) {
+            let c = Coordinate(latitude: lat, longitude: lon)
+            if c.isValid { return c }
+        }
+
+        return nil
+    }
+
     private static func extractPlaceName(from url: URL) -> String? {
-        let path = url.path
-        guard let placeRange = path.range(of: "/place/") else { return nil }
-        let after = path[placeRange.upperBound...]
-        let segment = after.split(separator: "/").first.map(String.init) ?? ""
-        let decoded = segment
+        // Parse from raw absoluteString BEFORE percent-decoding so `%2F` (e.g. "1264%2F47%2F5C") isn't split as a path slash!
+        let raw = url.absoluteString
+        guard let placeRange = raw.range(of: "/place/") else { return nil }
+        let after = raw[placeRange.upperBound...]
+        let rawSegment = after.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+        let cleanedSegment = rawSegment.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawSegment
+        let decoded = cleanedSegment
             .replacingOccurrences(of: "+", with: " ")
-            .removingPercentEncoding ?? segment
+            .removingPercentEncoding ?? cleanedSegment
         let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || parseRawCoordinates(trimmed) != nil { return nil }
         return trimmed

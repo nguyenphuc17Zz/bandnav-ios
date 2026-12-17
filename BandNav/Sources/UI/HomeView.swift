@@ -1,325 +1,730 @@
 import SwiftUI
+import MapKit
 
 struct HomeView: View {
     @ObservedObject var viewModel: NavigationViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isSearchFocused: Bool
 
+    @State private var cameraPosition: MapCameraPosition = .camera(
+        MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(latitude: 10.7769, longitude: 106.7009),
+            distance: 2800,
+            heading: 0,
+            pitch: 48
+        )
+    )
+    @State private var is3DMap: Bool = true
+    @State private var hasCenteredOnUser: Bool = false
+    @State private var isSheetExpanded: Bool = false
+    @GestureState private var sheetDragOffset: CGFloat = 0
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                headerStatusCard
-                permissionChecklistBanner
-                smartSearchBar
-                if viewModel.hasClipboardURLHint {
-                    clipboardSuggestionCard
+        let p = D3Palette(scheme: colorScheme)
+
+        GeometryReader { geo in
+            let compactHeight = max(320, min(420, geo.size.height * 0.46))
+            let expandedHeight = max(compactHeight + 140, geo.size.height * 0.82)
+            let baseHeight = isSheetExpanded ? expandedHeight : compactHeight
+            let liveHeight = max(compactHeight - 28, min(expandedHeight + 24, baseHeight - sheetDragOffset))
+
+            ZStack(alignment: .bottom) {
+                // Full-screen 3D Elevated MapKit Background
+                Map(position: $cameraPosition) {
+                    if let userCoord = userMapCoordinate {
+                        Annotation("", coordinate: userCoord) {
+                            RadarPulseMarker(accent: p.signal, isNavigatingChevron: false)
+                        }
+                    }
+
+                    ForEach(viewModel.savedPlaces) { place in
+                        Annotation(
+                            place.name,
+                            coordinate: CLLocationCoordinate2D(
+                                latitude: place.coordinate.latitude,
+                                longitude: place.coordinate.longitude
+                            )
+                        ) {
+                            Button {
+                                D3Haptics.light()
+                                viewModel.selectSavedPlace(place)
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(p.bgCard)
+                                        .frame(width: 30, height: 30)
+                                        .overlay(Circle().strokeBorder(p.signal, lineWidth: 2))
+                                        .shadow(color: p.shadowColor, radius: 6, y: 2)
+                                    Image(systemName: place.iconName)
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(p.signal)
+                                }
+                            }
+                            .buttonStyle(D3TactileButtonStyle())
+                        }
+                    }
                 }
-                if !viewModel.searchResults.isEmpty {
-                    searchResultsList
+                .mapStyle(.standard(elevation: .realistic))
+                .mapControls { }
+                .ignoresSafeArea()
+                .onAppear {
+                    if let coord = viewModel.locationService.latestCoordinate {
+                        hasCenteredOnUser = true
+                        centerMap(on: coord, animated: false)
+                    }
                 }
-                savedPlacesSection
-                if !viewModel.recentDestinations.isEmpty {
-                    recentDestinationsSection
+                .onChange(of: viewModel.locationService.latestCoordinate) { _, newCoord in
+                    if let coord = newCoord, !hasCenteredOnUser {
+                        hasCenteredOnUser = true
+                        centerMap(on: coord, animated: true)
+                    }
                 }
-                shortcutTipCard
+
+                // Top Floating Status Bar + Permission Banner + Toast
+                VStack(spacing: 10) {
+                    topFloatingBar(palette: p)
+                    permissionChecklistBanner(palette: p)
+                    if let toast = viewModel.toastMessage {
+                        Text(toast)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(p.inkText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Capsule().fill(p.inkFill))
+                            .shadow(color: p.shadowColor, radius: 12, y: 4)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .animation(D3Spring.soft, value: viewModel.toastMessage)
+
+                // Floating Map Controls (3D/2D + Recenter) hovering cleanly above Sheet
+                if !isSheetExpanded {
+                    VStack(spacing: 10) {
+                        D3MapCircleButton(
+                            systemImage: "",
+                            tint: is3DMap ? p.signal : p.textPrimary,
+                            textLabel: is3DMap ? "3D" : "2D"
+                        ) {
+                            is3DMap.toggle()
+                            if let coord = viewModel.locationService.latestCoordinate {
+                                centerMap(on: coord, animated: true)
+                            } else {
+                                centerMap(on: Coordinate(latitude: 10.7769, longitude: 106.7009), distance: 2600, animated: true)
+                            }
+                        }
+
+                        D3MapCircleButton(systemImage: "location.fill", tint: p.signal) {
+                            if let coord = viewModel.locationService.latestCoordinate {
+                                centerMap(on: coord, animated: true)
+                            } else {
+                                viewModel.locationService.requestOneShotFix()
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, liveHeight + 14)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                }
+
+                // Concentric Bento 2-Detent Draggable Bottom Sheet
+                bentoBottomSheet(palette: p, height: liveHeight)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .animation(D3Spring.soft, value: isSheetExpanded)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("BandNav")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    viewModel.showSettings = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.body.weight(.semibold))
-                }
-                .accessibilityLabel("Cài đặt")
+        .toolbar(.hidden, for: .navigationBar)
+        .onChange(of: isSearchFocused) { _, focused in
+            if focused && !isSheetExpanded {
+                withAnimation(D3Spring.soft) { isSheetExpanded = true }
             }
         }
-        .overlay(alignment: .bottom) {
-            if let toast = viewModel.toastMessage {
-                Text(toast)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color.blue.gradient, in: Capsule())
-                    .shadow(radius: 6)
-                    .padding(.bottom, 14)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+        .onChange(of: viewModel.searchResults.count) { _, count in
+            if count > 0 && !isSheetExpanded {
+                withAnimation(D3Spring.soft) { isSheetExpanded = true }
             }
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Top Bar & Permission Banner
 
-    private var headerStatusCard: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: viewModel.settings.routingEngine == .googleRoutes && !viewModel.googleAPIKey.isEmpty ? "scooter" : "map.fill")
-                        .foregroundStyle(.blue)
-                    Text(engineSummaryText)
-                        .font(.subheadline.weight(.semibold))
-                }
-                Text(avoidanceSummaryText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            HStack(spacing: 5) {
+    private func topFloatingBar(palette p: D3Palette) -> some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Circle()
-                    .fill(viewModel.notifier.isAuthorized ? Color.green : Color.orange)
+                    .fill(viewModel.notifier.isAuthorized ? p.emerald : p.amber)
                     .frame(width: 8, height: 8)
-                Text(viewModel.notifier.isAuthorized ? "ANCS Bật" : "Chưa bật TB")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(viewModel.notifier.isAuthorized ? .green : .orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(viewModel.notifier.isAuthorized ? "BandNav • ANCS Bật" : "BandNav • Chưa bật TB")
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(p.textPrimary)
+                    Text(engineSummaryText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .d3FloatingSurface(radius: 999)
+
+            Spacer()
+
+            D3MapCircleButton(
+                systemImage: colorScheme == .light ? "moon.fill" : "sun.max.fill",
+                tint: colorScheme == .light ? p.textPrimary : p.amber
+            ) {
+                viewModel.toggleAppearanceQuick(currentScheme: colorScheme)
+            }
+            .accessibilityLabel("Đổi giao diện Sáng/Tối")
+
+            D3MapCircleButton(systemImage: "gearshape.fill") {
+                viewModel.showSettings = true
+            }
+            .accessibilityLabel("Cài đặt")
         }
-        .padding(14)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
     }
 
     @ViewBuilder
-    private var permissionChecklistBanner: some View {
+    private func permissionChecklistBanner(palette p: D3Palette) -> some View {
         let needsLocation = !viewModel.locationService.hasAlwaysPermission
         let needsNotif = !viewModel.notifier.isAuthorized
 
         if needsLocation || needsNotif {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text("Cần cấp đủ quyền để rung khi khóa máy")
-                        .font(.subheadline.weight(.semibold))
-                }
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(p.amber)
 
-                HStack(spacing: 10) {
-                    if needsLocation {
-                        Button("Bật GPS Luôn luôn") {
-                            viewModel.locationService.requestPermission()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cấp đủ quyền để Band rung khi khóa máy")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(p.textPrimary)
+                    HStack(spacing: 8) {
+                        if needsLocation {
+                            Button("Bật GPS Luôn") {
+                                D3Haptics.light()
+                                viewModel.locationService.requestPermission()
+                            }
+                            .font(.system(size: 11, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(p.signal))
+                            .buttonStyle(D3TactileButtonStyle())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                    if needsNotif {
-                        Button("Bật Thông báo") {
-                            Task { _ = await viewModel.notifier.requestAuthorization() }
+                        if needsNotif {
+                            Button("Bật Thông báo") {
+                                D3Haptics.light()
+                                Task { _ = await viewModel.notifier.requestAuthorization() }
+                            }
+                            .font(.system(size: 11, weight: .heavy))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(p.amber))
+                            .buttonStyle(D3TactileButtonStyle())
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
                     }
+                    .padding(.top, 2)
                 }
+                Spacer(minLength: 0)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .d3FloatingSurface(radius: D3Radius.tile)
         }
     }
 
-    private var smartSearchBar: some View {
-        VStack(spacing: 10) {
+    // MARK: - Concentric Bento Bottom Sheet
+
+    private func bentoBottomSheet(palette p: D3Palette, height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // Drag Handle Zone
+            VStack(spacing: 8) {
+                Capsule()
+                    .fill(p.borderMedium)
+                    .frame(width: 40, height: 4.5)
+                    .padding(.top, 10)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 10)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                D3Haptics.light()
+                isSearchFocused = false
+                withAnimation(D3Spring.soft) {
+                    isSheetExpanded.toggle()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($sheetDragOffset) { value, state, _ in
+                        state = value.translation.height
+                    }
+                    .onEnded { value in
+                        let dy = value.translation.height
+                        if dy < -45 {
+                            D3Haptics.light()
+                            withAnimation(D3Spring.soft) { isSheetExpanded = true }
+                        } else if dy > 45 {
+                            D3Haptics.light()
+                            isSearchFocused = false
+                            withAnimation(D3Spring.soft) { isSheetExpanded = false }
+                        }
+                    }
+            )
+
+            // Search & Multiline Paste Field (Pinned at top of sheet)
+            smartSearchArea(palette: p)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
+            // Scrollable Bento Content
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    quickPOIChipsRow(palette: p)
+
+                    if viewModel.hasClipboardURLHint {
+                        clipboardSuggestionCard(palette: p)
+                    }
+
+                    if !viewModel.searchResults.isEmpty {
+                        searchResultsList(palette: p)
+                    }
+
+                    savedPlacesBentoSection(palette: p)
+
+                    if !viewModel.recentDestinations.isEmpty {
+                        recentDestinationsSection(palette: p)
+                    }
+
+                    shortcutTipCard(palette: p)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 26)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .frame(height: height)
+        .frame(maxWidth: .infinity)
+        .background(
+            UnevenRoundedRectangle(
+                topLeadingRadius: D3Radius.sheet,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: D3Radius.sheet,
+                style: .continuous
+            )
+            .fill(p.bgCard)
+            .shadow(color: p.shadowColor, radius: 22, x: 0, y: -6)
+            .ignoresSafeArea(edges: .bottom)
+        )
+        .overlay(alignment: .top) {
+            UnevenRoundedRectangle(
+                topLeadingRadius: D3Radius.sheet,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: D3Radius.sheet,
+                style: .continuous
+            )
+            .stroke(p.borderSubtle, lineWidth: 1)
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: - Search & Paste Block
+
+    private func smartSearchArea(palette p: D3Palette) -> some View {
+        VStack(spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(p.textMuted)
 
-                TextField("Tìm quán/đường hoặc dán link Google Maps…", text: $viewModel.searchQuery)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .focused($isSearchFocused)
-                    .onChange(of: viewModel.searchQuery) { _, newValue in
-                        viewModel.onSearchQueryChanged(newValue)
-                    }
-                    .onSubmit {
-                        isSearchFocused = false
-                        viewModel.submitSearchBar()
-                    }
+                TextField(
+                    "Tìm quán, đường hoặc dán link Google Maps…",
+                    text: $viewModel.searchQuery,
+                    axis: .vertical
+                )
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(p.textPrimary)
+                .lineLimit(1...4)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($isSearchFocused)
+                .onChange(of: viewModel.searchQuery) { _, newValue in
+                    viewModel.onSearchQueryChanged(newValue)
+                }
+                .onSubmit {
+                    isSearchFocused = false
+                    viewModel.submitSearchBar()
+                }
 
                 if viewModel.isSearching {
-                    ProgressView().scaleEffect(0.8)
+                    ProgressView()
+                        .tint(p.signal)
+                        .scaleEffect(0.85)
                 } else if !viewModel.searchQuery.isEmpty {
                     Button {
-                        viewModel.searchQuery = ""
-                        viewModel.onSearchQueryChanged("")
+                        D3Haptics.light()
+                        viewModel.clearSearch()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 18))
+                            .foregroundStyle(p.textMuted)
                     }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+            .background(
+                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                    .fill(p.bgTray)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                    .strokeBorder(isSearchFocused ? p.signal.opacity(0.6) : p.borderSubtle, lineWidth: isSearchFocused ? 1.5 : 1)
+            )
 
-            HStack(spacing: 10) {
+            if GoogleMapsLinkParser.looksLikeMapLinkOrCoords(viewModel.searchQuery) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(p.emerald)
+                    Text("Đã nhận link / tọa độ Google Maps — bấm Tìm tuyến ngay!")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(p.emerald)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+            }
+
+            HStack(spacing: 8) {
                 PasteButton(payloadType: String.self) { strings in
                     isSearchFocused = false
+                    D3Haptics.light()
                     viewModel.handlePastedStrings(strings)
                 }
                 .buttonStyle(.bordered)
                 .labelStyle(.titleAndIcon)
-                .tint(.blue)
-                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .tint(p.signal)
+                .buttonBorderShape(.roundedRectangle(radius: D3Radius.row))
 
                 if !viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
                         isSearchFocused = false
+                        D3Haptics.medium()
                         viewModel.submitSearchBar()
                     } label: {
-                        Label("Tìm tuyến ngay", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("Tìm tuyến ngay")
+                                .font(.system(size: 14, weight: .heavy))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                .fill(p.signal)
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
+                    .buttonStyle(D3TactileButtonStyle())
+                } else {
+                    Spacer(minLength: 0)
+                    Text(avoidanceShortText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(1)
                 }
             }
         }
     }
 
-    private var clipboardSuggestionCard: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "link.circle.fill")
-                .font(.title2)
-                .foregroundStyle(.blue)
+    // MARK: - Quick POI Chips (G Navigation Inspired)
+
+    private func quickPOIChipsRow(palette p: D3Palette) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(QuickPOICategory.allCases) { category in
+                    let isSelected = viewModel.activePOICategory == category
+                    Button {
+                        D3Haptics.light()
+                        isSearchFocused = false
+                        withAnimation(D3Spring.soft) { isSheetExpanded = true }
+                        viewModel.searchQuickPOI(category)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: category.systemImage)
+                                .font(.system(size: 12, weight: .bold))
+                            Text(category.label)
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundStyle(isSelected ? p.inkText : p.textPrimary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(
+                            Capsule().fill(isSelected ? p.inkFill : p.bgTray)
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(isSelected ? Color.clear : p.borderSubtle, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(D3TactileButtonStyle())
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    // MARK: - Clipboard Suggestion
+
+    private func clipboardSuggestionCard(palette p: D3Palette) -> some View {
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                    .fill(p.emerald.opacity(0.16))
+                    .frame(width: 38, height: 38)
+                Image(systemName: "link")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(p.emerald)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Phát hiện đường link vừa copy")
-                    .font(.subheadline.weight(.semibold))
-                Text("Dẫn đường ngay từ link Google Maps (Zalo/Messenger)?")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("Phát hiện link vừa copy")
+                    .font(.system(size: 13, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
+                Text("Dẫn đường ngay từ Google Maps?")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(p.textSecondary)
             }
-            Spacer()
+
+            Spacer(minLength: 4)
 
             PasteButton(payloadType: String.self) { strings in
+                D3Haptics.medium()
                 viewModel.handlePastedStrings(strings)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
-            .tint(.blue)
+            .tint(p.emerald)
 
             Button {
+                D3Haptics.light()
                 viewModel.dismissClipboardHint()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(p.textMuted)
+                    .padding(6)
             }
+            .buttonStyle(.plain)
         }
         .padding(12)
-        .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        .background(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .fill(p.emeraldSubtle)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.blue.opacity(0.35), lineWidth: 1)
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .strokeBorder(p.emerald.opacity(0.32), lineWidth: 1)
         )
     }
 
-    private var searchResultsList: some View {
-        VStack(spacing: 0) {
-            ForEach(viewModel.searchResults) { item in
-                Button {
-                    isSearchFocused = false
-                    viewModel.selectSearchResult(item)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "mappin.circle.fill")
-                            .foregroundStyle(.red)
-                            .font(.title3)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            if !item.address.isEmpty {
-                                Text(item.address)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
+    // MARK: - Live Search / POI Results
+
+    private func searchResultsList(palette p: D3Palette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(viewModel.activePOICategory.map { "\($0.label) gần bạn" } ?? "Kết quả tìm kiếm")
+                    .font(.system(size: 13, weight: .heavy))
+                    .foregroundStyle(p.textSecondary)
+                Spacer()
+                Button("Đóng") {
+                    D3Haptics.light()
+                    viewModel.clearSearch()
                 }
-                if item.id != viewModel.searchResults.last?.id {
-                    Divider().padding(.leading, 44)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(p.signal)
+            }
+
+            VStack(spacing: 0) {
+                ForEach(viewModel.searchResults) { item in
+                    Button {
+                        isSearchFocused = false
+                        D3Haptics.medium()
+                        viewModel.selectSearchResult(item)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: D3Radius.small, style: .continuous)
+                                    .fill(p.signalSubtle)
+                                    .frame(width: 34, height: 34)
+                                Image(systemName: viewModel.activePOICategory?.systemImage ?? "mappin.and.ellipse")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(p.signal)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(p.textPrimary)
+                                    .lineLimit(1)
+                                if !item.address.isEmpty {
+                                    Text(item.address)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer(minLength: 4)
+
+                            if let origin = viewModel.locationService.latestCoordinate {
+                                let d = origin.distance(to: item.coordinate)
+                                Text(BandNotificationFormatter.formatDistanceShort(d))
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(p.textSecondary)
+                            }
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(p.textMuted)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                    .buttonStyle(D3TactileButtonStyle(pressedScale: 0.985))
+
+                    if item.id != viewModel.searchResults.last?.id {
+                        Divider()
+                            .overlay(p.borderSubtle)
+                            .padding(.leading, 56)
+                    }
                 }
             }
+            .background(
+                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                    .fill(p.bgTray)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                    .strokeBorder(p.borderSubtle, lineWidth: 1)
+            )
         }
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private var savedPlacesSection: some View {
+    // MARK: - Saved Places Concentric Bento Grid
+
+    private func savedPlacesBentoSection(palette p: D3Palette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Địa điểm đã lưu")
-                    .font(.headline)
+                Text("Địa điểm quen")
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
                 Spacer()
                 Button {
+                    D3Haptics.light()
                     viewModel.showAddPlaceSheet = true
                 } label: {
-                    Label("Thêm", systemImage: "plus.circle.fill")
-                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 13, weight: .bold))
+                        Text("Thêm")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    .foregroundStyle(p.signal)
                 }
+                .buttonStyle(.plain)
             }
 
             if viewModel.savedPlaces.isEmpty {
                 Button {
+                    D3Haptics.light()
                     viewModel.showAddPlaceSheet = true
                 } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: "house.and.flag.fill")
-                            .font(.title2)
-                            .foregroundStyle(.blue)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                .fill(p.signalSubtle)
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "house.and.flag.fill")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(p.signal)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Lưu Nhà, Công ty hoặc Quán quen")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text("Bấm 1 chạm để dẫn đường ngay không cần tìm lại")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(p.textPrimary)
+                            Text("Bấm 1 chạm để đi ngay không cần tìm lại")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.textSecondary)
                         }
                         Spacer()
                         Image(systemName: "plus")
-                            .foregroundStyle(.blue)
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(p.signal)
                     }
-                    .padding(14)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                            .fill(p.bgTray)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                            .strokeBorder(p.borderSubtle, lineWidth: 1)
+                    )
                 }
+                .buttonStyle(D3TactileButtonStyle())
             } else {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                    spacing: 10
+                ) {
                     ForEach(viewModel.savedPlaces) { place in
                         Button {
+                            D3Haptics.medium()
                             viewModel.selectSavedPlace(place)
                         } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Image(systemName: place.iconName)
-                                    .font(.title3)
-                                    .foregroundStyle(.blue)
-                                Text(place.name)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(place.address)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 8) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: D3Radius.small, style: .continuous)
+                                        .fill(p.signalSubtle)
+                                        .frame(width: 34, height: 34)
+                                    Image(systemName: place.iconName)
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundStyle(p.signal)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(place.name)
+                                        .font(.system(size: 13, weight: .heavy))
+                                        .foregroundStyle(p.textPrimary)
+                                        .lineLimit(1)
+                                    Text(place.address)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(p.textSecondary)
+                                        .lineLimit(1)
+                                }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                            .padding(11)
+                            .background(
+                                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                    .fill(p.bgTray)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                    .strokeBorder(p.borderSubtle, lineWidth: 1)
+                            )
                         }
+                        .buttonStyle(D3TactileButtonStyle())
                         .contextMenu {
                             Button(role: .destructive) {
                                 viewModel.deleteSavedPlace(place)
@@ -333,88 +738,149 @@ struct HomeView: View {
         }
     }
 
-    private var recentDestinationsSection: some View {
+    // MARK: - Recent Destinations
+
+    private func recentDestinationsSection(palette p: D3Palette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("5 điểm gần đây")
-                    .font(.headline)
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
                 Spacer()
                 Button("Xóa lịch sử") {
+                    D3Haptics.light()
                     viewModel.clearRecents()
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(p.textSecondary)
+                .buttonStyle(.plain)
             }
 
             VStack(spacing: 0) {
                 ForEach(viewModel.recentDestinations) { recent in
                     Button {
+                        D3Haptics.medium()
                         viewModel.selectRecentDestination(recent)
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .foregroundStyle(.secondary)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: D3Radius.small, style: .continuous)
+                                    .fill(p.bgCard)
+                                    .frame(width: 32, height: 32)
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(p.textSecondary)
+                            }
+
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(recent.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(p.textPrimary)
                                     .lineLimit(1)
                                 if !recent.address.isEmpty {
                                     Text(recent.address)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.textSecondary)
                                         .lineLimit(1)
                                 }
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(p.textMuted)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 11)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
                     }
+                    .buttonStyle(D3TactileButtonStyle(pressedScale: 0.985))
+
                     if recent.id != viewModel.recentDestinations.last?.id {
-                        Divider().padding(.leading, 42)
+                        Divider()
+                            .overlay(p.borderSubtle)
+                            .padding(.leading, 54)
                     }
                 }
             }
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+            .background(
+                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                    .fill(p.bgTray)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                    .strokeBorder(p.borderSubtle, lineWidth: 1)
+            )
         }
     }
 
-    private var shortcutTipCard: some View {
+    // MARK: - Shortcut Tip Card
+
+    private func shortcutTipCard(palette p: D3Palette) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "square.and.arrow.up.circle.fill")
-                .font(.title3)
-                .foregroundStyle(.teal)
+            ZStack {
+                RoundedRectangle(cornerRadius: D3Radius.small, style: .continuous)
+                    .fill(p.signalSubtle)
+                    .frame(width: 32, height: 32)
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(p.signal)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text("Mẹo đi nhanh 1 chạm từ Google Maps")
-                    .font(.footnote.weight(.semibold))
-                Text("Tìm địa điểm trên Google Maps → Chia sẻ → chọn phím tắt \"Chỉ đường Band\" (gọi bandnav://go?input=...). Xem mục Cài đặt để test rung trên Band 11 Pro.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(p.textPrimary)
+                Text("Tìm địa điểm trên Google Maps → Chia sẻ → chọn phím tắt \"Chỉ đường Band\" (bandnav://go?input=...). Vào Cài đặt để test rung Band 11 Pro.")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(p.textSecondary)
             }
         }
         .padding(12)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .fill(p.bgTray)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .strokeBorder(p.borderSubtle, lineWidth: 1)
+        )
     }
 
     // MARK: - Helpers
+
+    private var userMapCoordinate: CLLocationCoordinate2D? {
+        guard let c = viewModel.locationService.latestCoordinate else { return nil }
+        return CLLocationCoordinate2D(latitude: c.latitude, longitude: c.longitude)
+    }
+
+    private func centerMap(on coord: Coordinate, distance: Double = 620, animated: Bool) {
+        let cam = MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(latitude: coord.latitude, longitude: coord.longitude),
+            distance: distance,
+            heading: 0,
+            pitch: is3DMap ? 52 : 0
+        )
+        if animated {
+            withAnimation(D3Spring.soft) {
+                cameraPosition = .camera(cam)
+            }
+        } else {
+            cameraPosition = .camera(cam)
+        }
+    }
 
     private var engineSummaryText: String {
         if viewModel.settings.routingEngine == .googleRoutes && !viewModel.googleAPIKey.isEmpty {
             let used = viewModel.googleQuota.currentUsedCount()
             return "Google Xe máy (\(used)/\(viewModel.settings.googleMonthlySoftCap))"
         }
-        return "Apple MapKit (Miễn phí)"
+        return "Apple MapKit • Miễn phí"
     }
 
-    private var avoidanceSummaryText: String {
+    private var avoidanceShortText: String {
         var parts: [String] = []
-        if viewModel.settings.avoidHighways { parts.append("Tránh cao tốc") }
-        if viewModel.settings.avoidTolls { parts.append("Tránh thu phí") }
-        if viewModel.settings.avoidFerries { parts.append("Tránh phà") }
-        return parts.isEmpty ? "Chế độ Ô tô (mọi tuyến)" : parts.joined(separator: " • ")
+        if viewModel.settings.avoidHighways { parts.append("Né cao tốc") }
+        if viewModel.settings.avoidTolls { parts.append("Né thu phí") }
+        if viewModel.settings.avoidFerries { parts.append("Né phà") }
+        return parts.isEmpty ? "Chế độ Ô tô" : parts.joined(separator: " • ")
     }
 }

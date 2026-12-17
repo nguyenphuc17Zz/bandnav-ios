@@ -4,199 +4,310 @@ import MapKit
 struct RoutePreviewView: View {
     @ObservedObject var viewModel: NavigationViewModel
     let destination: ResolvedDestination
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var is3DPreview: Bool = true
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Interactive Mini Map displaying 1-3 candidate routes
-            ZStack(alignment: .bottom) {
-                Map(position: $cameraPosition) {
-                    ForEach(alternateRoutes) { route in
-                        MapPolyline(coordinates: mapCoordinates(for: route))
-                            .stroke(Color.gray.opacity(0.55), style: StrokeStyle(lineWidth: 5, lineCap: .round, dash: [6, 5]))
-                    }
+        let p = D3Palette(scheme: colorScheme)
 
-                    if let selected = viewModel.selectedCandidateRoute {
-                        if mapCoordinates(for: selected).count >= 2 {
-                            MapPolyline(coordinates: mapCoordinates(for: selected))
-                                .stroke(Color.blue, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
-                        }
-                        if let start = mapCoordinates(for: selected).first {
-                            Annotation("Xuất phát", coordinate: start) {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 14, height: 14)
-                                    .overlay(Circle().stroke(.white, lineWidth: 2.5))
-                            }
-                        }
-                    }
-
-                    Marker(
-                        destination.name,
-                        coordinate: CLLocationCoordinate2D(
-                            latitude: destination.coordinate.latitude,
-                            longitude: destination.coordinate.longitude
-                        )
+        Map(position: $cameraPosition) {
+            ForEach(alternateRoutes) { route in
+                MapPolyline(coordinates: mapCoordinates(for: route))
+                    .stroke(
+                        Color.gray.opacity(p.isLight ? 0.55 : 0.65),
+                        style: StrokeStyle(lineWidth: 5, lineCap: .round, dash: [7, 6])
                     )
-                    .tint(.red)
+            }
+
+            if let selected = viewModel.selectedCandidateRoute {
+                if mapCoordinates(for: selected).count >= 2 {
+                    MapPolyline(coordinates: mapCoordinates(for: selected))
+                        .stroke(
+                            Color.white.opacity(p.isLight ? 0.90 : 0.30),
+                            style: StrokeStyle(lineWidth: 10, lineCap: .round, lineJoin: .round)
+                        )
+                    MapPolyline(coordinates: mapCoordinates(for: selected))
+                        .stroke(
+                            p.signal,
+                            style: StrokeStyle(lineWidth: 6.5, lineCap: .round, lineJoin: .round)
+                        )
                 }
-                .frame(height: 245)
-                .onAppear { fitCameraToSelectedRoute() }
-                .onChange(of: viewModel.selectedRouteIndex) { _, _ in fitCameraToSelectedRoute() }
 
-                // Avoidance badge + 1-tap Motorbike/Car mode switch
-                HStack {
-                    HStack(spacing: 6) {
-                        Image(systemName: viewModel.settings.avoidHighways ? "scooter" : "car.fill")
-                        Text(avoidBadgeText)
+                if let start = mapCoordinates(for: selected).first {
+                    Annotation("Xuất phát", coordinate: start) {
+                        Circle()
+                            .fill(p.emerald)
+                            .frame(width: 15, height: 15)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 3))
+                            .shadow(color: p.shadowColor, radius: 4, y: 2)
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.75), in: Capsule())
+                }
+            }
 
-                    Spacer()
+            Marker(
+                destination.name,
+                coordinate: CLLocationCoordinate2D(
+                    latitude: destination.coordinate.latitude,
+                    longitude: destination.coordinate.longitude
+                )
+            )
+            .tint(p.rose)
+        }
+        .mapStyle(.standard(elevation: .realistic))
+        .mapControls { }
+        .ignoresSafeArea()
+        .onAppear { fitCameraToSelectedRoute(animated: false) }
+        .onChange(of: viewModel.selectedRouteIndex) { _, _ in
+            fitCameraToSelectedRoute(animated: true)
+        }
+        .onChange(of: is3DPreview) { _, _ in
+            fitCameraToSelectedRoute(animated: true)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            topFloatingControls(palette: p)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            bottomBentoDeck(palette: p)
+        }
+        .toolbar(.hidden, for: .navigationBar)
+    }
 
-                    Button("Đổi Xe máy/Ô tô") {
-                        viewModel.toggleQuickMotorbikeAvoidance()
-                    }
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
+    // MARK: - Top Floating Controls
+
+    private func topFloatingControls(palette p: D3Palette) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Button {
+                D3Haptics.light()
+                viewModel.closePreview()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .heavy))
+                    Text("Đổi điểm")
+                        .font(.system(size: 13, weight: .heavy))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(p.textPrimary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .d3FloatingSurface(radius: 999)
+            }
+            .buttonStyle(D3TactileButtonStyle())
+
+            Spacer(minLength: 4)
+
+            VehicleSpringPill(isMotorbikeMode: viewModel.isMotorbikeMode) { motorbike in
+                viewModel.setMotorbikeMode(motorbike)
+            }
+
+            Spacer(minLength: 4)
+
+            VStack(spacing: 8) {
+                D3MapCircleButton(
+                    systemImage: colorScheme == .light ? "moon.fill" : "sun.max.fill",
+                    tint: colorScheme == .light ? p.textPrimary : p.amber
+                ) {
+                    viewModel.toggleAppearanceQuick(currentScheme: colorScheme)
+                }
+
+                D3MapCircleButton(
+                    systemImage: "",
+                    tint: is3DPreview ? p.signal : p.textPrimary,
+                    textLabel: is3DPreview ? "3D" : "2D"
+                ) {
+                    is3DPreview.toggle()
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Bottom Concentric Bento Deck
+
+    private func bottomBentoDeck(palette p: D3Palette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let banner = viewModel.routingNoticeBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(p.amber)
+                    Text(banner)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
                 }
                 .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                        .fill(p.amberSubtle)
+                )
             }
 
-            // Route cards + Giant CTA buttons
+            // Destination Header + Pin Verification Badge
+            VStack(alignment: .leading, spacing: 4) {
+                Text(destination.name)
+                    .font(.system(size: 19, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(2)
+
+                if !destination.address.isEmpty {
+                    Text(destination.address)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 8) {
+                    let isVerifiedPin = destination.source == .googleMapsPin || destination.source == .rawCoordinate
+                    HStack(spacing: 5) {
+                        Image(systemName: isVerifiedPin ? "checkmark.seal.fill" : "mappin.and.ellipse")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("\(destination.source.rawValue) • \(String(format: "%.5f, %.5f", destination.coordinate.latitude, destination.coordinate.longitude))")
+                            .font(.system(size: 11, weight: .bold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isVerifiedPin ? p.emerald : p.textSecondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(isVerifiedPin ? p.emeraldSubtle : p.bgTray)
+                    )
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
+            }
+
+            // Candidate Route Cards (Zero AI blue tint on text!)
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let banner = viewModel.routingNoticeBanner {
-                        HStack(spacing: 8) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(.orange)
-                            Text(banner)
-                                .font(.caption)
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(destination.name)
-                            .font(.title3.weight(.bold))
-                        if !destination.address.isEmpty {
-                            Text(destination.address)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    VStack(spacing: 8) {
-                        ForEach(Array(viewModel.candidateRoutes.enumerated()), id: \.element.id) { idx, route in
-                            let isSelected = idx == viewModel.selectedRouteIndex
-                            Button {
+                VStack(spacing: 8) {
+                    ForEach(Array(viewModel.candidateRoutes.enumerated()), id: \.element.id) { idx, route in
+                        let isSelected = idx == viewModel.selectedRouteIndex
+                        Button {
+                            D3Haptics.light()
+                            withAnimation(D3Spring.settle) {
                                 viewModel.selectedRouteIndex = idx
-                            } label: {
-                                HStack(spacing: 12) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 8) {
-                                            Text(BandNotificationFormatter.formatMinutes(route.durationSeconds))
-                                                .font(.headline.weight(.bold))
-                                                .foregroundStyle(.primary)
-                                            Text("• \(BandNotificationFormatter.formatDistanceShort(route.distanceMeters))")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        Text(route.summary)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                    }
-                                    Spacer()
-                                    VStack(alignment: .trailing, spacing: 4) {
-                                        Text(route.engineUsed == .googleRoutes ? "Google Xe máy" : "Apple MapKit")
-                                            .font(.caption2.weight(.bold))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(
-                                                (isSelected ? Color.blue : Color.secondary.opacity(0.2)),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(isSelected ? .white : .secondary)
-
-                                        Text("\(route.steps.count) đoạn")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .padding(13)
-                                .background(
-                                    isSelected ? Color.blue.opacity(0.10) : Color(uiColor: .secondarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 14)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14)
-                                        .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
-                                )
                             }
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(BandNotificationFormatter.formatMinutes(route.durationSeconds))
+                                            .font(.system(size: 19, weight: .heavy, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundStyle(p.textPrimary)
+                                        Text("• \(BandNotificationFormatter.formatDistanceShort(route.distanceMeters))")
+                                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundStyle(p.textSecondary)
+                                    }
+                                    Text(route.summary)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.textSecondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+
+                                Spacer(minLength: 4)
+
+                                VStack(alignment: .trailing, spacing: 5) {
+                                    Text(route.engineUsed == .googleRoutes ? "Google Xe máy" : "Apple MapKit")
+                                        .font(.system(size: 10, weight: .heavy))
+                                        .foregroundStyle(isSelected ? .white : p.textSecondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            Capsule().fill(isSelected ? p.signal : p.bgCard)
+                                        )
+
+                                    Text("\(route.steps.count) đoạn • \(avoidBadgeShort)")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(p.textMuted)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(13)
+                            .background(
+                                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                    .fill(isSelected ? p.signalSubtle : p.bgTray)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                    .strokeBorder(isSelected ? p.signal : p.borderSubtle, lineWidth: isSelected ? 2 : 1)
+                            )
                         }
+                        .buttonStyle(D3TactileButtonStyle(pressedScale: 0.98))
                     }
                 }
-                .padding(16)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .frame(maxHeight: viewModel.candidateRoutes.count > 2 ? 195 : 175)
+            .scrollIndicators(.hidden)
 
-            // Thumb-friendly bottom bar
-            VStack(spacing: 10) {
+            // Primary Royal Signal Blue CTA + Recessed 4x 3D Simulation Button
+            VStack(spacing: 8) {
                 Button {
+                    D3Haptics.medium()
                     viewModel.startSelectedRoute(simulate4x: false)
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "play.fill")
+                            .font(.system(size: 15, weight: .bold))
                         if let sel = viewModel.selectedCandidateRoute {
                             Text("BẮT ĐẦU DẪN ĐƯỜNG (\(BandNotificationFormatter.formatMinutes(sel.durationSeconds)))")
                         } else {
                             Text("BẮT ĐẦU DẪN ĐƯỜNG")
                         }
                     }
-                    .font(.headline.weight(.bold))
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
+                    .frame(height: 54)
+                    .background(
+                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                            .fill(p.signal)
+                    )
+                    .shadow(color: p.signal.opacity(0.32), radius: 12, y: 5)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.blue)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .buttonStyle(D3TactileButtonStyle())
 
                 Button {
+                    D3Haptics.light()
                     viewModel.startSelectedRoute(simulate4x: true)
                 } label: {
-                    Label("Chạy thử lộ trình tua nhanh 4x (test tại nhà)", systemImage: "bolt.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(p.amber)
+                        Text("Chạy thử 3D tua nhanh 4x (test tại nhà)")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(p.textPrimary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 42)
+                    .background(
+                        RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                            .fill(p.bgTray)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                            .strokeBorder(p.borderSubtle, lineWidth: 1)
+                    )
                 }
-                .buttonStyle(.bordered)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(Color(uiColor: .systemBackground))
-        }
-        .navigationTitle("Chọn tuyến đường")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button("Đổi điểm") {
-                    viewModel.closePreview()
-                }
+                .buttonStyle(D3TactileButtonStyle())
             }
         }
+        .padding(16)
+        .d3FloatingSurface(radius: D3Radius.sheet)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
+
+    // MARK: - Helpers
 
     private var alternateRoutes: [NavigationRoute] {
         let selectedId = viewModel.selectedCandidateRoute?.id
@@ -207,15 +318,14 @@ struct RoutePreviewView: View {
         route.polyline.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
     }
 
-    private var avoidBadgeText: String {
-        var items: [String] = []
-        if viewModel.settings.avoidHighways { items.append("Tránh cao tốc") }
-        if viewModel.settings.avoidTolls { items.append("Né thu phí") }
-        if viewModel.settings.avoidFerries { items.append("Né phà") }
-        return items.isEmpty ? "Chế độ Ô tô" : items.joined(separator: " · ")
+    private var avoidBadgeShort: String {
+        if viewModel.isMotorbikeMode {
+            return "Né cao tốc"
+        }
+        return "Ô tô"
     }
 
-    private func fitCameraToSelectedRoute() {
+    private func fitCameraToSelectedRoute(animated: Bool) {
         guard let route = viewModel.selectedCandidateRoute, !route.polyline.isEmpty else { return }
         let lats = route.polyline.map(\.latitude)
         let lons = route.polyline.map(\.longitude)
@@ -226,10 +336,24 @@ struct RoutePreviewView: View {
             latitude: (minLat + maxLat) * 0.5,
             longitude: (minLon + maxLon) * 0.5
         )
-        let span = MKCoordinateSpan(
-            latitudeDelta: max(0.006, (maxLat - minLat) * 1.45),
-            longitudeDelta: max(0.006, (maxLon - minLon) * 1.45)
+        let cornerA = Coordinate(latitude: minLat, longitude: minLon)
+        let cornerB = Coordinate(latitude: maxLat, longitude: maxLon)
+        let diagonalMeters = cornerA.distance(to: cornerB)
+        let cameraDistance = max(480.0, diagonalMeters * (is3DPreview ? 2.25 : 2.0))
+
+        let cam = MapCamera(
+            centerCoordinate: center,
+            distance: cameraDistance,
+            heading: 0,
+            pitch: is3DPreview ? 38 : 0
         )
-        cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
+
+        if animated {
+            withAnimation(D3Spring.soft) {
+                cameraPosition = .camera(cam)
+            }
+        } else {
+            cameraPosition = .camera(cam)
+        }
     }
 }

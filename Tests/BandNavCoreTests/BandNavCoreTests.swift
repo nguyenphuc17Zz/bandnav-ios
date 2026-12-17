@@ -50,6 +50,35 @@ final class BandNavCoreTests: XCTestCase {
         }
     }
 
+    func testParserHandlesRealGoVapAddressesWithEncodedSlashesAndHTMLFallback() {
+        // Real redirected URL with `%2F` inside address (1264/47/5C Lê Đức Thọ)
+        let slashURL = "https://www.google.com/maps/place/1264%2F47%2F5C,+1264%2F47+%C4%90.+L%C3%AA+%C4%90%E1%BB%A9c+Th%E1%BB%8D,+Ph%C6%B0%E1%BB%9Dng+An+H%E1%BB%99i+%C4%90%C3%B4ng/@10.8553786,106.6558406,17z/data=!3m1!4b1!4m6!3m5!1s0x317529b8ca8a306d:0x2e89ed1969386bf6!8m2!3d10.8553733!4d106.6584155"
+        if case let .coordinate(c, label) = GoogleMapsLinkParser.parse(input: slashURL, afterRedirect: true) {
+            XCTAssertEqual(c.latitude, 10.8553733, accuracy: 0.00001)
+            XCTAssertEqual(c.longitude, 106.6584155, accuracy: 0.00001)
+            XCTAssertTrue(label?.hasPrefix("1264/47/5C") == true, "Got label: \(label ?? "nil")")
+        } else {
+            XCTFail("Expected coordinate from real slash URL")
+        }
+
+        // Real redirected URL for Hồ Câu Tôm 3 Anh
+        let shrimpURL = "https://www.google.com/maps/place/H%E1%BB%93+C%C3%A2u+T%C3%B4m+3+Anh/@10.8558178,106.6556126,17z/data=!4m6!3m5!1s0x3175290006c3258f:0x430ea48fff2c04d1!8m2!3d10.8558125!4d106.6581875"
+        if case let .coordinate(c2, label2) = GoogleMapsLinkParser.parse(input: shrimpURL, afterRedirect: true) {
+            XCTAssertEqual(c2.latitude, 10.8558125, accuracy: 0.00001)
+            XCTAssertEqual(c2.longitude, 106.6581875, accuracy: 0.00001)
+            XCTAssertEqual(label2, "Hồ Câu Tôm 3 Anh")
+        } else {
+            XCTFail("Expected coordinate from Hồ Câu Tôm URL")
+        }
+
+        // HTML APP_INITIALIZATION_STATE fallback
+        let fakeHTML = "window.APP_INITIALIZATION_STATE=[[[3000,106.6581875,10.8558125],[null,null,10.8558125,106.6581875]]];"
+        let extracted = GoogleMapsLinkParser.extractCoordinateFromHTML(fakeHTML)
+        XCTAssertNotNil(extracted)
+        XCTAssertEqual(extracted?.latitude ?? 0, 10.8558125, accuracy: 0.00001)
+        XCTAssertEqual(extracted?.longitude ?? 0, 106.6581875, accuracy: 0.00001)
+    }
+
     // MARK: - PolylineDecoder Tests
 
     func testGoogleEncodedPolylineDecoding() {
@@ -349,5 +378,23 @@ final class BandNavCoreTests: XCTestCase {
         // Next month automatically resets to 0
         XCTAssertTrue(tracker.canUseGoogle(softCap: 850, now: jan))
         XCTAssertEqual(tracker.currentUsedCount(now: jan), 0)
+    }
+
+    func testDefaultLightAppearanceAndPolylineBearingFor3DCamera() {
+        let defaults = NavSettings()
+        XCTAssertEqual(defaults.appearance, .light)
+
+        // Pure North segment (bearing ~ 0) then East segment (bearing ~ 90)
+        let p0 = Coordinate(latitude: 10.7700, longitude: 106.7000)
+        let p1 = Coordinate(latitude: 10.7720, longitude: 106.7000) // ~222m North
+        let p2 = Coordinate(latitude: 10.7720, longitude: 106.7020) // ~218m East
+
+        let northSample = PolylineDecoder.coordinate(atDistance: 100, along: [p0, p1, p2])
+        XCTAssertNotNil(northSample)
+        XCTAssertEqual(northSample?.bearing ?? -1, 0.0, accuracy: 2.0)
+
+        let eastSample = PolylineDecoder.coordinate(atDistance: 300, along: [p0, p1, p2])
+        XCTAssertNotNil(eastSample)
+        XCTAssertEqual(eastSample?.bearing ?? -1, 90.0, accuracy: 2.0)
     }
 }

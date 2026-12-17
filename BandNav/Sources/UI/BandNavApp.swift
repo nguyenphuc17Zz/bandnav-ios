@@ -23,8 +23,11 @@ struct BandNavApp: App {
 
 private struct RootContainerView: View {
     @ObservedObject var viewModel: NavigationViewModel
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+
         NavigationStack {
             Group {
                 if let activeRoute = viewModel.activeRoute {
@@ -47,16 +50,21 @@ private struct RootContainerView: View {
         .overlay {
             if viewModel.isComputingRoutes {
                 ZStack {
-                    Color.black.opacity(0.35).ignoresSafeArea()
-                    VStack(spacing: 12) {
+                    Color.black.opacity(p.isLight ? 0.25 : 0.50).ignoresSafeArea()
+                    VStack(spacing: 14) {
                         ProgressView()
-                            .scaleEffect(1.2)
+                            .tint(p.signal)
+                            .scaleEffect(1.25)
                         Text("Đang giải mã điểm đến & tính lộ trình…")
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
                     }
-                    .padding(22)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 22)
+                    .d3FloatingSurface(radius: D3Radius.tile)
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
+                .animation(D3Spring.soft, value: viewModel.isComputingRoutes)
             }
         }
         .alert("Thông báo", isPresented: Binding(

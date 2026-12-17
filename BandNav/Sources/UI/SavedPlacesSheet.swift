@@ -3,6 +3,7 @@ import SwiftUI
 struct SavedPlacesSheet: View {
     @ObservedObject var viewModel: NavigationViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var name: String = ""
     @State private var selectedIcon: String = "house.fill"
@@ -19,34 +20,44 @@ struct SavedPlacesSheet: View {
     ]
 
     var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+
         NavigationStack {
             Form {
                 Section("Tên & Biểu tượng") {
                     HStack(spacing: 8) {
                         ForEach(presets, id: \.icon) { preset in
+                            let isSelected = selectedIcon == preset.icon
                             Button {
+                                D3Haptics.light()
                                 selectedIcon = preset.icon
                                 if name.isEmpty && preset.label != "Khác" {
                                     name = preset.label
                                 }
                             } label: {
-                                VStack(spacing: 4) {
+                                VStack(spacing: 5) {
                                     Image(systemName: preset.icon)
-                                        .font(.title3)
+                                        .font(.system(size: 18, weight: .bold))
                                     Text(preset.label)
-                                        .font(.caption2)
+                                        .font(.system(size: 11, weight: .bold))
                                 }
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 10)
                                 .background(
-                                    selectedIcon == preset.icon ? Color.blue.opacity(0.16) : Color(uiColor: .tertiarySystemGroupedBackground),
-                                    in: RoundedRectangle(cornerRadius: 10)
+                                    RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                        .fill(isSelected ? p.signalSubtle : p.bgTray)
                                 )
-                                .foregroundStyle(selectedIcon == preset.icon ? .blue : .primary)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                        .strokeBorder(isSelected ? p.signal : p.borderSubtle, lineWidth: isSelected ? 1.5 : 1)
+                                )
+                                .foregroundStyle(isSelected ? p.signal : p.textPrimary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(D3TactileButtonStyle())
                         }
                     }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
 
                     TextField("Tên gọi ngắn (VD: Nhà, Công ty, Phòng gym)", text: $name)
                 }
@@ -55,9 +66,19 @@ struct SavedPlacesSheet: View {
                     Toggle("Dùng vị trí GPS hiện tại", isOn: $useCurrentLocation)
 
                     if !useCurrentLocation {
-                        TextField("Dán link Google Maps hoặc nhập địa chỉ…", text: $addressOrLink)
+                        TextField("Dán link Google Maps hoặc nhập địa chỉ…", text: $addressOrLink, axis: .vertical)
+                            .lineLimit(1...4)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+
+                        PasteButton(payloadType: String.self) { strings in
+                            if let first = strings.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                                D3Haptics.light()
+                                addressOrLink = first
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(p.signal)
                     }
                 }
 
@@ -65,10 +86,11 @@ struct SavedPlacesSheet: View {
                     Section {
                         Text(localError)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(p.rose)
                     }
                 }
             }
+            .tint(p.signal)
             .navigationTitle("Lưu địa điểm quen")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -80,7 +102,11 @@ struct SavedPlacesSheet: View {
                         ProgressView()
                     } else {
                         Button("Lưu") { save() }
-                            .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || (!useCurrentLocation && addressOrLink.trimmingCharacters(in: .whitespaces).isEmpty))
+                            .fontWeight(.bold)
+                            .disabled(
+                                name.trimmingCharacters(in: .whitespaces).isEmpty ||
+                                (!useCurrentLocation && addressOrLink.trimmingCharacters(in: .whitespaces).isEmpty)
+                            )
                     }
                 }
             }
@@ -88,6 +114,7 @@ struct SavedPlacesSheet: View {
     }
 
     private func save() {
+        D3Haptics.medium()
         isSaving = true
         localError = nil
         Task {
@@ -98,6 +125,7 @@ struct SavedPlacesSheet: View {
                     input: addressOrLink,
                     useCurrentLocation: useCurrentLocation
                 )
+                D3Haptics.success()
                 dismiss()
             } catch {
                 localError = error.localizedDescription
