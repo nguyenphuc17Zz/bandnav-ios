@@ -258,7 +258,12 @@ final class NavigationViewModel: ObservableObject {
         isSearching = true
 
         searchDebounceTask = Task {
-            let origin = locationService.latestCoordinate ?? await locationService.acquireQuickFix(timeoutSeconds: 3.0)
+            let origin: Coordinate?
+            if let cached = locationService.latestCoordinate {
+                origin = cached
+            } else {
+                origin = await locationService.acquireQuickFix(timeoutSeconds: 3.0)
+            }
             guard !Task.isCancelled else { return }
             do {
                 let items = try await linkResolver.searchPlaces(
