@@ -11,6 +11,8 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
 
     private let center = UNUserNotificationCenter.current()
     private let categoryId = "BANDNAV_TURN_ALERT"
+    private let stateLock = NSLock()
+    private var activeTurnNotificationIds: [String] = []
 
     private override init() {
         super.init()
@@ -46,8 +48,30 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
     }
 
     /// Fires a turn notification immediately over ANCS (plus a 1.3s follow-up pulse if `doublePulse` is true).
-    func send(_ payload: BandAlertPayload, delaySeconds: TimeInterval = 0) {
+    /// When `replacePrevious` is true, previous BandNav turn cards are removed via ANCS (`EventIDNotificationRemoved`)
+    /// BEFORE posting the fresh UUID card, keeping strictly ONE live guidance card on Huawei Band 11 Pro.
+    func send(_ payload: BandAlertPayload, delaySeconds: TimeInterval = 0, replacePrevious: Bool = true) {
         let primaryId = "bandnav-\(UUID().uuidString)"
+        let secondId: String? = (payload.doublePulse && payload.secondPulseTitle != nil)
+            ? "bandnav-pulse2-\(UUID().uuidString)"
+            : nil
+
+        var idsToRemove: [String] = []
+        stateLock.lock()
+        if replacePrevious {
+            idsToRemove = activeTurnNotificationIds
+            activeTurnNotificationIds = secondId.map { [primaryId, $0] } ?? [primaryId]
+        } else {
+            activeTurnNotificationIds.append(primaryId)
+            if let secondId { activeTurnNotificationIds.append(secondId) }
+        }
+        stateLock.unlock()
+
+        if !idsToRemove.isEmpty {
+            center.removePendingNotificationRequests(withIdentifiers: idsToRemove)
+            center.removeDeliveredNotifications(withIdentifiers: idsToRemove)
+        }
+
         scheduleNotification(
             id: primaryId,
             title: payload.title,
@@ -55,8 +79,7 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
             delaySeconds: delaySeconds
         )
 
-        if payload.doublePulse, let secondTitle = payload.secondPulseTitle {
-            let secondId = "bandnav-pulse2-\(UUID().uuidString)"
+        if let secondId, let secondTitle = payload.secondPulseTitle {
             scheduleNotification(
                 id: secondId,
                 title: secondTitle,
@@ -97,6 +120,10 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
     }
 
     func clearDeliveredNavigationAlerts() {
+        stateLock.lock()
+        activeTurnNotificationIds.removeAll()
+        stateLock.unlock()
+        center.removeAllPendingNotificationRequests()
         center.removeAllDeliveredNotifications()
     }
 

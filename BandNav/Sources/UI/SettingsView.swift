@@ -76,8 +76,19 @@ struct SettingsView: View {
                         )
                     }
 
+                    Toggle("1 thẻ duy nhất trên Band (tự xóa thẻ cũ)", isOn: $viewModel.settings.singleCardOnBand)
+                    Toggle("Báo xác nhận ngay sau khi vừa quẹo", isOn: $viewModel.settings.postTurnConfirmEnabled)
+                    Toggle("Theo dõi chủ động (500m → 250m → 120m → 50m)", isOn: $viewModel.settings.activeTrackingCountdown)
+
+                    if viewModel.settings.activeTrackingCountdown {
+                        Text("Chỉ cập nhật khi xe đang chạy (đứng đèn đỏ im lặng 100%). Thẻ cũ tự thu hồi qua ANCS để vuốt lên trên Band luôn chỉ thấy đúng 1 thẻ mới nhất.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Toggle("Nhắc giữ nhịp mỗi 1 km đường thẳng", isOn: $viewModel.settings.straightHeartbeatEnabled)
+                    }
+
                     Toggle("Rung 2 nhịp sát cua Trái / Quay đầu", isOn: $viewModel.settings.doublePulseLeftUTurn)
-                    Toggle("Nhắc giữ nhịp mỗi 1 km đường thẳng", isOn: $viewModel.settings.straightHeartbeatEnabled)
                     Toggle("Nút hỏi đường trên Band (⏭ / ⏮ / ⏯)", isOn: $viewModel.settings.bandRemoteControlEnabled)
 
                     if viewModel.settings.bandRemoteControlEnabled {
@@ -133,6 +144,7 @@ struct SettingsView: View {
                             .foregroundStyle(viewModel.voiceCoach.isHeadphoneConnected ? p.emerald : .secondary)
                     }
 
+                    Toggle("Giữ sáng màn hình iPhone khi dẫn đường", isOn: $viewModel.settings.keepPhoneScreenAwake)
                     Toggle("Chạm Địa điểm đã lưu là chạy ngay", isOn: $viewModel.settings.instantStartForSavedPlaces)
 
                     Picker("Giao diện iPhone", selection: $viewModel.settings.appearance) {
@@ -157,7 +169,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Checklist bắt buộc để Band 11 Pro luôn rung")
                 } footer: {
-                    Text("BandNav v1.1.1 • 3D Cockpit Edition cho Huawei Band 11 Pro")
+                    Text("BandNav v1.1.2 • 3D Cockpit Edition cho Huawei Band 11 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

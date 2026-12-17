@@ -38,7 +38,9 @@ public struct NavigationSnapshot: Equatable, Sendable {
 
 public enum NavigationEvent: Equatable, Sendable {
     case started(NavigationSnapshot)
+    case postTurnConfirmed(NavigationSnapshot)
     case prepare(NavigationSnapshot)
+    case countdownUpdate(NavigationSnapshot)
     case imminent(NavigationSnapshot)
     case straightHeartbeat(NavigationSnapshot)
     case rerouteRequested(from: Coordinate)
@@ -68,6 +70,10 @@ public final class TurnByTurnEngine {
 
         public static let doubleTurnLookAheadMeters: Double = 150.0
         public static let straightHeartbeatMinSegmentMeters: Double = 1500.0
+        public static let activeCountdownStraightIntervalMeters: Double = 500.0
+        public static let activeCountdownMinSegmentMeters: Double = 700.0
+        public static let activeMidCountdownMeters: Double = 125.0
+        public static let movingMinSpeedMps: Double = 1.2 // ~4.3 km/h (silent while stopped at red lights)
 
         public static let offRouteDistanceMeters: Double = 55.0
         public static let offRouteRequiredConsecutiveFixes: Int = 3
@@ -92,7 +98,9 @@ public final class TurnByTurnEngine {
     public private(set) var hasAutoStopped: Bool = false
 
     private var hasStarted: Bool = false
+    private var firedPostTurnForStep: Set<Int> = []
     private var firedPrepareForStep: Set<Int> = []
+    private var firedMidCountdownForStep: Set<Int> = []
     private var firedImminentForStep: Set<Int> = []
     private var lastStraightHeartbeatRemaining: Double?
 
@@ -117,7 +125,9 @@ public final class TurnByTurnEngine {
         self.hasArrived = false
         self.hasAutoStopped = false
         self.hasStarted = false
+        self.firedPostTurnForStep.removeAll()
         self.firedPrepareForStep.removeAll()
+        self.firedMidCountdownForStep.removeAll()
         self.firedImminentForStep.removeAll()
         self.lastStraightHeartbeatRemaining = nil
         self.consecutiveOffRouteCount = 0
@@ -202,18 +212,24 @@ public final class TurnByTurnEngine {
         }
 
         // 3. Emit start announcement on first fix
-        if !hasStarted {
+        let justStarted = !hasStarted
+        if justStarted {
             hasStarted = true
             let startSnap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
             events.append(.started(startSnap))
             // Initialize straight heartbeat anchor so we don't immediately re-fire
-            if startSnap.distanceToTurnMeters >= Constants.straightHeartbeatMinSegmentMeters {
+            let minSeg = settings.activeTrackingCountdown
+                ? Constants.activeCountdownMinSegmentMeters
+                : Constants.straightHeartbeatMinSegmentMeters
+            if startSnap.distanceToTurnMeters >= minSeg {
                 lastStraightHeartbeatRemaining = startSnap.distanceToTurnMeters
             }
         }
 
         // 4. Advance step if user completed the turn and entered next segment
+        let previousStepIndex = currentStepIndex
         advanceStepIfNeeded(for: coordinate)
+        let didAdvanceStep = currentStepIndex > previousStepIndex
 
         // 5. Evaluate off-route against entire route polyline
         let routeProjection = PolylineDecoder.project(coordinate, onto: route.polyline)
@@ -244,30 +260,59 @@ public final class TurnByTurnEngine {
         let snapshot = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
         let stepIdx = currentStepIndex
         let distToTurn = snapshot.distanceToTurnMeters
+        let isMoving = speedMps >= Constants.movingMinSpeedMps
 
         if distToTurn <= snapshot.imminentThresholdMeters {
             if !firedImminentForStep.contains(stepIdx) {
                 firedImminentForStep.insert(stepIdx)
+                firedMidCountdownForStep.insert(stepIdx)
                 firedPrepareForStep.insert(stepIdx)
+                firedPostTurnForStep.insert(stepIdx)
                 events.append(.imminent(snapshot))
             }
         } else if distToTurn <= snapshot.prepareThresholdMeters {
             if !firedPrepareForStep.contains(stepIdx) {
                 firedPrepareForStep.insert(stepIdx)
+                firedPostTurnForStep.insert(stepIdx)
                 events.append(.prepare(snapshot))
+            } else if settings.activeTrackingCountdown &&
+                        isMoving &&
+                        !firedMidCountdownForStep.contains(stepIdx) &&
+                        distToTurn <= Constants.activeMidCountdownMeters &&
+                        distToTurn > snapshot.imminentThresholdMeters + 25.0 {
+                // Active tracking mid-turn countdown (~120m) only while moving
+                firedMidCountdownForStep.insert(stepIdx)
+                events.append(.countdownUpdate(snapshot))
             }
-        } else if settings.straightHeartbeatEnabled &&
-                    distToTurn > snapshot.prepareThresholdMeters + 250.0 {
-            // Long straight segment heartbeat every `straightHeartbeatMeters` (default 1000m)
-            let stepLength = route.steps[stepIdx].distanceMeters
-            if stepLength >= Constants.straightHeartbeatMinSegmentMeters {
-                if let lastRem = lastStraightHeartbeatRemaining {
-                    if (lastRem - distToTurn) >= settings.straightHeartbeatMeters {
+        } else if didAdvanceStep &&
+                    !justStarted &&
+                    settings.postTurnConfirmEnabled &&
+                    !firedPostTurnForStep.contains(stepIdx) {
+            // Instant post-turn confirmation right after entering the new road
+            firedPostTurnForStep.insert(stepIdx)
+            lastStraightHeartbeatRemaining = distToTurn
+            events.append(.postTurnConfirmed(snapshot))
+        } else {
+            let wantHeartbeat = settings.straightHeartbeatEnabled || settings.activeTrackingCountdown
+            let bufferAbovePrepare = settings.activeTrackingCountdown ? 140.0 : 250.0
+            if wantHeartbeat && distToTurn > snapshot.prepareThresholdMeters + bufferAbovePrepare {
+                let stepLength = route.steps[stepIdx].distanceMeters
+                let minSegment = settings.activeTrackingCountdown
+                    ? Constants.activeCountdownMinSegmentMeters
+                    : Constants.straightHeartbeatMinSegmentMeters
+                let interval = settings.activeTrackingCountdown
+                    ? min(settings.straightHeartbeatMeters, Constants.activeCountdownStraightIntervalMeters)
+                    : settings.straightHeartbeatMeters
+
+                if stepLength >= minSegment {
+                    if let lastRem = lastStraightHeartbeatRemaining {
+                        if isMoving && (lastRem - distToTurn) >= interval {
+                            lastStraightHeartbeatRemaining = distToTurn
+                            events.append(.straightHeartbeat(snapshot))
+                        }
+                    } else {
                         lastStraightHeartbeatRemaining = distToTurn
-                        events.append(.straightHeartbeat(snapshot))
                     }
-                } else {
-                    lastStraightHeartbeatRemaining = distToTurn
                 }
             }
         }

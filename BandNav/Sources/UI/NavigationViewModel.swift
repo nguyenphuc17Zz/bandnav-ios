@@ -23,6 +23,7 @@ final class NavigationViewModel: ObservableObject {
         didSet {
             store.saveSettings(settings)
             engine?.settings = settings
+            updateIdleTimer()
         }
     }
     @Published var googleAPIKey: String {
@@ -136,6 +137,7 @@ final class NavigationViewModel: ObservableObject {
         Task { await notifier.refreshAuthorizationStatus() }
         googleQuota = store.loadGoogleQuota()
         detectClipboardURLSilently()
+        updateIdleTimer()
     }
 
     /// Handles `bandnav://go?input=...` (from Apple Shortcut) and `bandnav://place?name=...`.
@@ -488,6 +490,7 @@ final class NavigationViewModel: ObservableObject {
             locationService.startNavigationTracking()
             startGPSWatchdog()
         }
+        updateIdleTimer()
     }
 
     func stopNavigation(clearAlerts: Bool = false, returnToHome: Bool = true) {
@@ -514,6 +517,7 @@ final class NavigationViewModel: ObservableObject {
             selectedRouteIndex = 0
             routingNoticeBanner = nil
         }
+        updateIdleTimer()
     }
 
     func resendCurrentAlertToBand() {
@@ -560,6 +564,12 @@ final class NavigationViewModel: ObservableObject {
             wasSimulated4x: isSimulating4x,
             wasIdleAutoStop: wasIdleAutoStop
         )
+        updateIdleTimer()
+    }
+
+    private func updateIdleTimer() {
+        let shouldKeepAwake = settings.keepPhoneScreenAwake && activeRoute != nil && arrivalSummary == nil
+        UIApplication.shared.isIdleTimerDisabled = shouldKeepAwake
     }
 
     // MARK: - Saved Places Management
@@ -798,7 +808,7 @@ final class NavigationViewModel: ObservableObject {
     private func deliverToBandAndVoice(_ payload: BandAlertPayload) {
         lastBandPayload = payload
         bandPulseTick += 1
-        notifier.send(payload)
+        notifier.send(payload, replacePrevious: settings.singleCardOnBand)
         voiceCoach.speak(
             payload.speechText,
             mode: settings.voiceMode,

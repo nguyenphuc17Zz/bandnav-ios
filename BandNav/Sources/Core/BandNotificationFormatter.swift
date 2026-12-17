@@ -38,8 +38,12 @@ public enum BandNotificationFormatter {
         switch event {
         case .started(let snapshot):
             return formatTurn(snapshot: snapshot, imminent: false, isStart: true, settings: settings)
+        case .postTurnConfirmed(let snapshot):
+            return formatPostTurnConfirmation(snapshot: snapshot, settings: settings)
         case .prepare(let snapshot):
             return formatTurn(snapshot: snapshot, imminent: false, isStart: false, settings: settings)
+        case .countdownUpdate(let snapshot):
+            return formatTurn(snapshot: snapshot, imminent: false, isStart: false, settings: settings, allowDoublePulse: false)
         case .imminent(let snapshot):
             return formatTurn(snapshot: snapshot, imminent: true, isStart: false, settings: settings)
         case .straightHeartbeat(let snapshot):
@@ -195,6 +199,48 @@ public enum BandNotificationFormatter {
             doublePulse: shouldDoublePulse,
             secondPulseTitle: secondTitle,
             secondPulseBody: secondBody
+        )
+    }
+
+    private static func formatPostTurnConfirmation(snapshot: NavigationSnapshot, settings: NavSettings) -> BandAlertPayload {
+        let distText = formatDistanceShort(snapshot.distanceToTurnMeters)
+        let style = settings.symbolStyle
+        let upSym = symbol(for: .straight, style: style)
+        let upPart = upSym.isEmpty ? "" : "\(upSym) "
+        let title = "\(upPart)ĐI THẲNG \(distText)"
+
+        var lines: [String] = []
+        let cleanOn = cleanName(snapshot.onRoadName)
+        let cleanTo = cleanName(snapshot.toRoadName)
+        if let onRoad = cleanOn {
+            lines.append("Trên: \(onRoad)")
+        }
+
+        if snapshot.upcomingManeuver == .arrive {
+            let arrSym = symbol(for: .arrive, style: style)
+            let arrPart = arrSym.isEmpty ? "" : "\(arrSym) "
+            lines.append("Rồi \(arrPart)Tới \(cleanTo ?? snapshot.destinationName)")
+        } else {
+            let turnSym = symbol(for: snapshot.upcomingManeuver, style: style)
+            let turnPart = turnSym.isEmpty ? "" : "\(turnSym) "
+            let turnVerb = actionTitleCase(for: snapshot.upcomingManeuver)
+            let toPart = cleanTo.map { " \($0)" } ?? ""
+            lines.append("Rồi \(turnPart)\(turnVerb)\(toPart)")
+        }
+
+        let enteredSpoken = cleanOn.map { "Đã vào \($0). " } ?? ""
+        let toSpoken = cleanTo.map { " ra \($0)" } ?? ""
+        let speech: String
+        if snapshot.upcomingManeuver == .arrive {
+            speech = "\(enteredSpoken)Đi thẳng \(formatDistanceSpoken(snapshot.distanceToTurnMeters)) sẽ đến \(snapshot.destinationName)."
+        } else {
+            speech = "\(enteredSpoken)Đi thẳng \(formatDistanceSpoken(snapshot.distanceToTurnMeters)), rồi \(actionSpoken(for: snapshot.upcomingManeuver))\(toSpoken)."
+        }
+
+        return BandAlertPayload(
+            title: title,
+            body: lines.joined(separator: "\n"),
+            speechText: speech
         )
     }
 

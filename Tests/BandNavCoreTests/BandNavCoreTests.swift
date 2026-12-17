@@ -435,4 +435,85 @@ final class BandNavCoreTests: XCTestCase {
         XCTAssertEqual(split.name, "Hồ Câu Tôm 3 Anh")
         XCTAssertEqual(split.address, "1264/47 Đ. Lê Đức Thọ, P. An Hội Đông, Hồ Chí Minh")
     }
+
+    func testBackwardCompatibleSettingsAndActiveTrackingPostTurn() throws {
+        // 1. Old v1.1.1 JSON without v1.1.2 keys must decode cleanly without wiping existing user prefs
+        let oldJSON = """
+        {
+          "routingEngine": "appleMapKit",
+          "avoidHighways": true,
+          "avoidTolls": true,
+          "avoidFerries": false,
+          "symbolStyle": "unicode",
+          "speedAdaptiveMilestones": true,
+          "fixedPrepareMeters": 250,
+          "fixedImminentMeters": 50,
+          "doublePulseLeftUTurn": true,
+          "straightHeartbeatEnabled": true,
+          "straightHeartbeatMeters": 1000,
+          "voiceMode": "off",
+          "bandRemoteControlEnabled": false,
+          "instantStartForSavedPlaces": true,
+          "appearance": "dark",
+          "googleMonthlySoftCap": 850
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(NavSettings.self, from: oldJSON)
+        XCTAssertEqual(decoded.appearance, .dark)
+        XCTAssertEqual(decoded.voiceMode, .off)
+        XCTAssertTrue(decoded.instantStartForSavedPlaces)
+        XCTAssertTrue(decoded.singleCardOnBand)
+        XCTAssertTrue(decoded.postTurnConfirmEnabled)
+        XCTAssertTrue(decoded.activeTrackingCountdown)
+        XCTAssertTrue(decoded.keepPhoneScreenAwake)
+
+        // 2. Post-Turn Confirmation & Active Countdown (500m -> 250m -> 120m -> 50m), silent when stopped at red light!
+        let p0 = Coordinate(latitude: 10.7700, longitude: 106.7000)
+        let p1 = Coordinate(latitude: 10.7810, longitude: 106.7000) // ~1.22 km North along Lê Đức Thọ
+        let p2 = Coordinate(latitude: 10.7810, longitude: 106.7085) // ~930m East along Phan Văn Trị
+        let p3 = Coordinate(latitude: 10.7840, longitude: 106.7085) // ~333m North along Quang Trung
+
+        let s0 = RouteStep(index: 0, instruction: "Đi trên Lê Đức Thọ", roadName: "Lê Đức Thọ", maneuver: .depart, distanceMeters: p0.distance(to: p1), durationSeconds: 120, startCoordinate: p0, endCoordinate: p1, polyline: [p0, p1])
+        let s1 = RouteStep(index: 1, instruction: "Rẽ phải vào Phan Văn Trị", roadName: "Phan Văn Trị", maneuver: .right, distanceMeters: p1.distance(to: p2), durationSeconds: 90, startCoordinate: p1, endCoordinate: p2, polyline: [p1, p2])
+        let s2 = RouteStep(index: 2, instruction: "Rẽ trái vào Quang Trung", roadName: "Quang Trung", maneuver: .left, distanceMeters: p2.distance(to: p3), durationSeconds: 40, startCoordinate: p2, endCoordinate: p3, polyline: [p2, p3])
+        let route = NavigationRoute(
+            name: "Active Tracking Test", summary: "", engineUsed: .appleMapKit,
+            destinationName: "Đích", destinationCoordinate: p3,
+            distanceMeters: s0.distanceMeters + s1.distanceMeters + s2.distanceMeters, durationSeconds: 250,
+            steps: [s0, s1, s2], polyline: [p0, p1, p2, p3]
+        )
+
+        let engine = TurnByTurnEngine(route: route, settings: NavSettings())
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Start at p0 (~1.22 km from p1)
+        _ = engine.processLocation(p0, speedMetersPerSecond: 10, timestamp: t0)
+
+        // Stopped at red light 550m down the road (speed == 0) -> MUST NOT fire straightHeartbeat!
+        let redLight = engine.processLocation(Coordinate(latitude: 10.7750, longitude: 106.7000), speedMetersPerSecond: 0, timestamp: t0.addingTimeInterval(50))
+        XCTAssertFalse(redLight.events.contains { if case .straightHeartbeat = $0 { return true }; return false })
+
+        // Resume moving at 10 m/s -> straightHeartbeat fires at 500m+ progress!
+        let moving500 = engine.processLocation(Coordinate(latitude: 10.7752, longitude: 106.7000), speedMetersPerSecond: 10, timestamp: t0.addingTimeInterval(60))
+        XCTAssertTrue(moving500.events.contains { if case .straightHeartbeat = $0 { return true }; return false })
+
+        // Prepare (~170m before p1) -> then mid-turn countdown (~110m before p1)
+        let prep = engine.processLocation(Coordinate(latitude: 10.7795, longitude: 106.7000), speedMetersPerSecond: 10, timestamp: t0.addingTimeInterval(100))
+        XCTAssertTrue(prep.events.contains { if case .prepare = $0 { return true }; return false })
+
+        let mid = engine.processLocation(Coordinate(latitude: 10.7800, longitude: 106.7000), speedMetersPerSecond: 10, timestamp: t0.addingTimeInterval(106))
+        XCTAssertTrue(mid.events.contains { if case .countdownUpdate = $0 { return true }; return false })
+
+        // Turn onto Phan Văn Trị (930m long) -> fires instant postTurnConfirmed!
+        let postTurn = engine.processLocation(Coordinate(latitude: 10.7810, longitude: 106.7004), speedMetersPerSecond: 9, timestamp: t0.addingTimeInterval(120))
+        XCTAssertEqual(postTurn.snapshot.currentStepIndex, 1)
+        if let confirmEvent = postTurn.events.first(where: { if case .postTurnConfirmed = $0 { return true }; return false }) {
+            let card = BandNotificationFormatter.format(event: confirmEvent, settings: NavSettings())
+            XCTAssertTrue(card.title.contains("ĐI THẲNG"))
+            XCTAssertTrue(card.body.contains("Trên: Phan Văn Trị"))
+            XCTAssertTrue(card.body.contains("Quang Trung"))
+        } else {
+            XCTFail("Expected postTurnConfirmed right after turning onto a long new road")
+        }
+    }
 }

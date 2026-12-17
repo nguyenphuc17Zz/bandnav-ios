@@ -496,6 +496,10 @@ public struct NavSettings: Codable, Equatable, Sendable {
     public var doublePulseLeftUTurn: Bool = true
     public var straightHeartbeatEnabled: Bool = true
     public var straightHeartbeatMeters: Double = 1000
+    public var singleCardOnBand: Bool = true
+    public var postTurnConfirmEnabled: Bool = true
+    public var activeTrackingCountdown: Bool = true
+    public var keepPhoneScreenAwake: Bool = true
     public var voiceMode: VoiceMode = .headphonesOnly
     public var bandRemoteControlEnabled: Bool = false
     public var instantStartForSavedPlaces: Bool = false
@@ -503,6 +507,53 @@ public struct NavSettings: Codable, Equatable, Sendable {
     public var googleMonthlySoftCap: Int = 850
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case routingEngine
+        case avoidHighways
+        case avoidTolls
+        case avoidFerries
+        case symbolStyle
+        case speedAdaptiveMilestones
+        case fixedPrepareMeters
+        case fixedImminentMeters
+        case doublePulseLeftUTurn
+        case straightHeartbeatEnabled
+        case straightHeartbeatMeters
+        case singleCardOnBand
+        case postTurnConfirmEnabled
+        case activeTrackingCountdown
+        case keepPhoneScreenAwake
+        case voiceMode
+        case bandRemoteControlEnabled
+        case instantStartForSavedPlaces
+        case appearance
+        case googleMonthlySoftCap
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        routingEngine = try c.decodeIfPresent(RoutingEngineChoice.self, forKey: .routingEngine) ?? .appleMapKit
+        avoidHighways = try c.decodeIfPresent(Bool.self, forKey: .avoidHighways) ?? true
+        avoidTolls = try c.decodeIfPresent(Bool.self, forKey: .avoidTolls) ?? true
+        avoidFerries = try c.decodeIfPresent(Bool.self, forKey: .avoidFerries) ?? false
+        symbolStyle = try c.decodeIfPresent(SymbolStyle.self, forKey: .symbolStyle) ?? .unicode
+        speedAdaptiveMilestones = try c.decodeIfPresent(Bool.self, forKey: .speedAdaptiveMilestones) ?? true
+        fixedPrepareMeters = try c.decodeIfPresent(Double.self, forKey: .fixedPrepareMeters) ?? 250
+        fixedImminentMeters = try c.decodeIfPresent(Double.self, forKey: .fixedImminentMeters) ?? 50
+        doublePulseLeftUTurn = try c.decodeIfPresent(Bool.self, forKey: .doublePulseLeftUTurn) ?? true
+        straightHeartbeatEnabled = try c.decodeIfPresent(Bool.self, forKey: .straightHeartbeatEnabled) ?? true
+        straightHeartbeatMeters = try c.decodeIfPresent(Double.self, forKey: .straightHeartbeatMeters) ?? 1000
+        singleCardOnBand = try c.decodeIfPresent(Bool.self, forKey: .singleCardOnBand) ?? true
+        postTurnConfirmEnabled = try c.decodeIfPresent(Bool.self, forKey: .postTurnConfirmEnabled) ?? true
+        activeTrackingCountdown = try c.decodeIfPresent(Bool.self, forKey: .activeTrackingCountdown) ?? true
+        keepPhoneScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepPhoneScreenAwake) ?? true
+        voiceMode = try c.decodeIfPresent(VoiceMode.self, forKey: .voiceMode) ?? .headphonesOnly
+        bandRemoteControlEnabled = try c.decodeIfPresent(Bool.self, forKey: .bandRemoteControlEnabled) ?? false
+        instantStartForSavedPlaces = try c.decodeIfPresent(Bool.self, forKey: .instantStartForSavedPlaces) ?? false
+        appearance = try c.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? .light
+        googleMonthlySoftCap = try c.decodeIfPresent(Int.self, forKey: .googleMonthlySoftCap) ?? 850
+    }
 }
 
 public struct SavedPlace: Codable, Equatable, Identifiable, Sendable {
