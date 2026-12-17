@@ -8,7 +8,11 @@ struct ActiveNavigationView: View {
 
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var is3DCamera: Bool = true
+    @State private var isFollowingUser: Bool = true
+    @State private var freeLookResetTask: Task<Void, Never>?
     @State private var bandPillPopped: Bool = false
+    @State private var showBandPreviewPopover: Bool = false
+    @State private var showTurnList: Bool = false
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
@@ -30,7 +34,7 @@ struct ActiveNavigationView: View {
 
             if let userCoord = currentDisplayCoordinate {
                 Annotation("", coordinate: userCoord) {
-                    RadarPulseMarker(accent: p.signal, isNavigatingChevron: true)
+                    RadarPulseMarker(accent: p.signal, isNavigatingChevron: viewModel.arrivalSummary == nil)
                 }
             }
 
@@ -45,44 +49,90 @@ struct ActiveNavigationView: View {
         }
         .mapStyle(.standard(elevation: .realistic))
         .mapControls { }
+        .onChange(of: cameraPosition.positionedByUser) { _, byUser in
+            if byUser && viewModel.arrivalSummary == nil && is3DCamera {
+                enterFreeLookMode()
+            }
+        }
+        .onMapCameraChange(frequency: .onEnd) { _ in
+            if !isFollowingUser && is3DCamera && viewModel.arrivalSummary == nil {
+                scheduleFreeLookAutoRecenter()
+            }
+        }
         .ignoresSafeArea()
         .onAppear {
             updateNavigationCamera(animated: false)
         }
+        .onDisappear {
+            freeLookResetTask?.cancel()
+            freeLookResetTask = nil
+        }
         .onChange(of: viewModel.liveCoordinate) { _, _ in
-            if is3DCamera {
+            if is3DCamera && isFollowingUser && viewModel.arrivalSummary == nil {
                 updateNavigationCamera(animated: true)
             }
         }
         .onChange(of: viewModel.liveHeading) { _, _ in
-            if is3DCamera {
+            if is3DCamera && isFollowingUser && viewModel.arrivalSummary == nil {
                 updateNavigationCamera(animated: true)
             }
         }
-        .onChange(of: is3DCamera) { _, _ in
+        .onChange(of: is3DCamera) { _, now3D in
+            if now3D {
+                freeLookResetTask?.cancel()
+                isFollowingUser = true
+            }
             updateNavigationCamera(animated: true)
         }
         .onChange(of: viewModel.bandPulseTick) { _, _ in
             triggerBandPillPop()
         }
+        .onChange(of: viewModel.arrivalSummary) { _, summary in
+            if let summary {
+                freeLookResetTask?.cancel()
+                showBandPreviewPopover = false
+                focusCameraOnArrival(summary.coordinate)
+            }
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
-            topTurnHUDContainer(palette: p, snapshot: snap)
+            if viewModel.arrivalSummary == nil {
+                topTurnHUDContainer(palette: p, snapshot: snap)
+            } else {
+                arrivalTopToastOnly(palette: p)
+            }
         }
         .overlay(alignment: .trailing) {
             rightFloatingButtons(palette: p)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomCockpitArea(palette: p, snapshot: snap)
+            if let summary = viewModel.arrivalSummary {
+                arrivalSummaryDeck(palette: p, summary: summary)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                bottomCockpitArea(palette: p, snapshot: snap)
+            }
         }
+        .animation(D3Spring.soft, value: viewModel.arrivalSummary != nil)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showTurnList) {
+            TurnListSheet(route: route, currentStepIndex: snap?.currentStepIndex)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .preferredColorScheme(viewModel.preferredColorScheme)
+        }
     }
 
-    // MARK: - Top Floating Turn HUD ("Trên: ... / Ra: ...")
+    // MARK: - Top Floating Turn HUD ("Trên: ... / Ra: ...", Tap for Turn List)
 
     private func topTurnHUDContainer(palette p: D3Palette, snapshot snap: NavigationSnapshot?) -> some View {
         VStack(spacing: 8) {
             topTurnHUDCard(palette: p, snapshot: snap)
+                .contentShape(RoundedRectangle(cornerRadius: D3Radius.hud, style: .continuous))
+                .onTapGesture {
+                    D3Haptics.light()
+                    showTurnList = true
+                }
 
             if let la = snap?.lookAheadTurn {
                 doubleTurnBanner(palette: p, lookAhead: la)
@@ -104,6 +154,21 @@ struct ActiveNavigationView: View {
         .padding(.top, 8)
         .animation(D3Spring.pop, value: snap?.lookAheadTurn)
         .animation(D3Spring.soft, value: viewModel.toastMessage)
+    }
+
+    @ViewBuilder
+    private func arrivalTopToastOnly(palette p: D3Palette) -> some View {
+        if let toast = viewModel.toastMessage {
+            Text(toast)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(p.inkText)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(p.inkFill))
+                .shadow(color: p.shadowColor, radius: 10, y: 4)
+                .padding(.top, 10)
+                .transition(.move(edge: .top).combined(with: .opacity))
+        }
     }
 
     private func topTurnHUDCard(palette p: D3Palette, snapshot snap: NavigationSnapshot?) -> some View {
@@ -140,8 +205,7 @@ struct ActiveNavigationView: View {
         }()
 
         let iconTileFill: Color = {
-            if isOffRoute { return Color.white.opacity(0.18) }
-            if isArrive { return Color.white.opacity(0.18) }
+            if isOffRoute || isArrive { return Color.white.opacity(0.18) }
             if isImminent {
                 return isDoublePulseImminent ? p.amber : p.signal
             }
@@ -164,7 +228,7 @@ struct ActiveNavigationView: View {
         } ?? "ĐANG ĐỊNH VỊ"
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Top Micro-Status Row
+            // Top Micro-Status Row (with subtle Turn List hint chevron)
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle()
@@ -183,11 +247,13 @@ struct ActiveNavigationView: View {
                 Spacer()
 
                 if let snap {
-                    Text(
-                        "\(viewModel.settings.speedAdaptiveMilestones ? "Mốc tốc độ" : "Mốc cố định") • \(snap.currentStepIndex + 1)/\(max(1, snap.totalSteps))"
-                    )
-                    .font(.system(size: 10, weight: .bold))
-                    .monospacedDigit()
+                    HStack(spacing: 4) {
+                        Text("Bước \(snap.currentStepIndex + 1)/\(max(1, snap.totalSteps))")
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .heavy))
+                    }
                     .foregroundStyle(secondaryText)
                 }
             }
@@ -198,7 +264,7 @@ struct ActiveNavigationView: View {
                     RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
                         .fill(iconTileFill)
                         .frame(width: 58, height: 58)
-                    Image(systemName: maneuverSystemImage(for: snap?.upcomingManeuver ?? .straight))
+                    Image(systemName: D3ManeuverIcon.systemImage(for: snap?.upcomingManeuver ?? .straight))
                         .font(.system(size: 27, weight: .heavy))
                         .foregroundStyle(iconTileTint)
                 }
@@ -255,12 +321,13 @@ struct ActiveNavigationView: View {
         .background(
             RoundedRectangle(cornerRadius: D3Radius.hud, style: .continuous)
                 .fill(cardFill)
+                .shadow(color: p.shadowColor, radius: 18, x: 0, y: 8)
         )
         .overlay(
             RoundedRectangle(cornerRadius: D3Radius.hud, style: .continuous)
                 .strokeBorder(useInvertedSurface ? Color.white.opacity(0.14) : p.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
         )
-        .shadow(color: p.shadowColor, radius: 18, x: 0, y: 8)
         .animation(D3Spring.soft, value: useInvertedSurface)
     }
 
@@ -292,12 +359,14 @@ struct ActiveNavigationView: View {
 
     private func rightFloatingButtons(palette p: D3Palette) -> some View {
         VStack(spacing: 10) {
-            D3MapCircleButton(
-                systemImage: "",
-                tint: is3DCamera ? p.signal : p.textPrimary,
-                textLabel: is3DCamera ? "3D" : "2D"
-            ) {
-                is3DCamera.toggle()
+            if viewModel.arrivalSummary == nil {
+                D3MapCircleButton(
+                    systemImage: "",
+                    tint: is3DCamera ? p.signal : p.textPrimary,
+                    textLabel: is3DCamera ? "3D" : "2D"
+                ) {
+                    is3DCamera.toggle()
+                }
             }
 
             D3MapCircleButton(
@@ -314,10 +383,47 @@ struct ActiveNavigationView: View {
         .padding(.trailing, 14)
     }
 
-    // MARK: - Bottom Cockpit Area (Speedometer + Band Pulse Pill + Dock)
+    // MARK: - Bottom Cockpit Area (Free-Look Recenter + Band Preview + Speedometer + Dock)
 
     private func bottomCockpitArea(palette p: D3Palette, snapshot snap: NavigationSnapshot?) -> some View {
-        VStack(spacing: 10) {
+        let totalMeters = max(1.0, route.distanceMeters)
+        let remainingMeters = snap?.remainingRouteMeters ?? totalMeters
+        let progressFraction = max(0.0, min(1.0, 1.0 - (remainingMeters / totalMeters)))
+
+        return VStack(spacing: 10) {
+            // Optional Mini Band 11 Pro OLED Card (toggled by tapping the Band Pill)
+            if showBandPreviewPopover, let payload = viewModel.lastBandPayload {
+                miniBandOLEDPreviewCard(payload: payload, palette: p)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.horizontal, 2)
+                    .transition(.scale(scale: 0.92, anchor: .bottomTrailing).combined(with: .opacity))
+            }
+
+            // Free-Look Recenter Pill (appears only when user pans/zooms the 3D map)
+            if !isFollowingUser && is3DCamera {
+                HStack {
+                    Button {
+                        recenterOnUser()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "location.north.fill")
+                                .font(.system(size: 12, weight: .heavy))
+                            Text("Về giữa")
+                                .font(.system(size: 13, weight: .heavy))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(p.signal))
+                        .shadow(color: p.signal.opacity(0.38), radius: 10, y: 4)
+                    }
+                    .buttonStyle(D3TactileButtonStyle())
+                    Spacer()
+                }
+                .padding(.horizontal, 2)
+                .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
+            }
+
             // Speedometer Dial (Left) + Live Band ANCS Pop Pill (Right)
             HStack(alignment: .bottom, spacing: 10) {
                 SpeedometerDial(speedKmh: Int((snap?.speedKmh ?? 0).rounded()))
@@ -328,8 +434,21 @@ struct ActiveNavigationView: View {
             }
             .padding(.horizontal, 2)
 
-            // Concentric Floating Cockpit Dock
+            // Concentric Floating Cockpit Dock + 3pt Progress Hairline
             VStack(spacing: 12) {
+                // 3pt trip progress hairline
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(p.bgTray)
+                        Capsule()
+                            .fill(p.signal)
+                            .frame(width: max(8, geo.size.width * progressFraction))
+                            .animation(D3Spring.soft, value: progressFraction)
+                    }
+                }
+                .frame(height: 3.5)
+
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         if let snap {
@@ -408,31 +527,246 @@ struct ActiveNavigationView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+        .animation(D3Spring.pop, value: isFollowingUser)
+        .animation(D3Spring.pop, value: showBandPreviewPopover)
     }
+
+    // MARK: - Live Band Pill & Mini OLED Wrist Card
 
     private func bandStatusPopPill(palette p: D3Palette) -> some View {
-        HStack(spacing: 7) {
-            Circle()
-                .fill(p.emerald)
-                .frame(width: 8, height: 8)
-            Image(systemName: "applewatch.radiowaves.left.and.right")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(p.emerald)
-            Text(viewModel.lastBandPayload != nil ? "Band đã rung" : "Band sẵn sàng")
-                .font(.system(size: 12, weight: .heavy))
-                .foregroundStyle(p.textPrimary)
+        let liveTitle = viewModel.lastBandPayload?.title ?? "Band sẵn sàng"
+        let hasPayload = viewModel.lastBandPayload != nil
+
+        return Button {
+            guard hasPayload else { return }
+            D3Haptics.light()
+            withAnimation(D3Spring.pop) {
+                showBandPreviewPopover.toggle()
+            }
+        } label: {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(p.emerald)
+                    .frame(width: 8, height: 8)
+                Image(systemName: "applewatch.radiowaves.left.and.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(p.emerald)
+                Text(liveTitle)
+                    .font(.system(size: 12, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if hasPayload {
+                    Image(systemName: showBandPreviewPopover ? "chevron.down" : "chevron.up")
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(p.textMuted)
+                }
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .d3FloatingSurface(radius: 999)
+            .overlay(
+                Capsule()
+                    .strokeBorder(bandPillPopped ? p.emerald : Color.clear, lineWidth: 2)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(bandPillPopped ? 1.07 : 1.0)
+            .animation(D3Spring.pop, value: bandPillPopped)
+            .frame(maxWidth: 235, alignment: .trailing)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 9)
-        .d3FloatingSurface(radius: 999)
-        .overlay(
-            Capsule().strokeBorder(bandPillPopped ? p.emerald : Color.clear, lineWidth: 2)
-        )
-        .scaleEffect(bandPillPopped ? 1.08 : 1.0)
-        .animation(D3Spring.pop, value: bandPillPopped)
+        .buttonStyle(D3TactileButtonStyle(pressedScale: 0.97))
     }
 
-    // MARK: - 3D Camera & Helpers
+    private func miniBandOLEDPreviewCard(payload: BandAlertPayload, palette p: D3Palette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(p.emerald)
+                    .frame(width: 6, height: 6)
+                Text("BAND 11 PRO • ANCS")
+                    .font(.system(size: 9, weight: .heavy))
+                    .tracking(0.6)
+                    .foregroundStyle(Color.white.opacity(0.62))
+                Spacer()
+                if payload.doublePulse {
+                    Text("RUNG 2 NHỊP")
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(Color(hex: 0x09090B))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(p.amber))
+                }
+            }
+
+            Text(payload.title)
+                .font(.system(size: 15, weight: .heavy, design: .rounded))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+
+            if !payload.body.isEmpty {
+                Text(payload.body)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.84))
+                    .lineLimit(4)
+            }
+        }
+        .padding(14)
+        .frame(width: 248, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .fill(Color(hex: 0x09090B))
+                .shadow(color: Color.black.opacity(0.36), radius: 16, y: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                .allowsHitTesting(false)
+        )
+        .onTapGesture {
+            D3Haptics.light()
+            withAnimation(D3Spring.pop) {
+                showBandPreviewPopover = false
+            }
+        }
+    }
+
+    // MARK: - Arrival Summary Deck (GPS Already Off for Battery Safety)
+
+    private func arrivalSummaryDeck(palette p: D3Palette, summary: ArrivalSummary) -> some View {
+        let isSaved = viewModel.isPlaceSaved(coordinate: summary.coordinate)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: summary.wasIdleAutoStop ? "pause.circle.fill" : "checkmark.seal.fill")
+                        .font(.system(size: 13, weight: .heavy))
+                    Text(summary.wasIdleAutoStop ? "ĐÃ TỰ DỪNG" : "ĐÃ TỚI NƠI")
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(0.5)
+                }
+                .foregroundStyle(summary.wasIdleAutoStop ? p.amber : p.emerald)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(summary.wasIdleAutoStop ? p.amberSubtle : p.emeraldSubtle))
+
+                Spacer()
+
+                Text("Đã tắt GPS tiết kiệm pin")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.textSecondary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(summary.destinationName)
+                    .font(.system(size: 21, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(2)
+
+                if !summary.destinationAddress.isEmpty {
+                    Text(summary.destinationAddress)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("QUÃNG ĐƯỜNG")
+                        .font(.system(size: 10, weight: .heavy))
+                        .tracking(0.5)
+                        .foregroundStyle(p.textMuted)
+                    Text(BandNotificationFormatter.formatDistanceShort(summary.totalDistanceMeters))
+                        .font(.system(size: 20, weight: .heavy, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(p.textPrimary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                        .fill(p.bgTray)
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(summary.wasSimulated4x ? "MÔ PHỎNG 4x" : "THỜI GIAN")
+                        .font(.system(size: 10, weight: .heavy))
+                        .tracking(0.5)
+                        .foregroundStyle(p.textMuted)
+                    Text(BandNotificationFormatter.formatMinutes(summary.elapsedSeconds))
+                        .font(.system(size: 20, weight: .heavy, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(p.textPrimary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                        .fill(p.bgTray)
+                )
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if isSaved {
+                        D3Haptics.light()
+                    } else {
+                        D3Haptics.success()
+                    }
+                    viewModel.toggleBookmark(
+                        name: summary.destinationName,
+                        address: summary.destinationAddress,
+                        coordinate: summary.coordinate
+                    )
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 14, weight: .bold))
+                        Text(isSaved ? "Đã lưu" : "Lưu điểm quen")
+                            .font(.system(size: 14, weight: .heavy))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .padding(.horizontal, 12)
+                    .foregroundStyle(isSaved ? p.signal : p.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(
+                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                            .fill(isSaved ? p.signalSubtle : p.bgTray)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                            .strokeBorder(isSaved ? p.signal.opacity(0.35) : p.borderSubtle, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Button {
+                    D3Haptics.success()
+                    viewModel.dismissArrivalAndReturnHome()
+                } label: {
+                    Text("Hoàn tất")
+                        .font(.system(size: 15, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .fill(p.signal)
+                        )
+                        .shadow(color: p.signal.opacity(0.32), radius: 12, y: 5)
+                }
+                .buttonStyle(D3TactileButtonStyle())
+            }
+        }
+        .padding(18)
+        .d3FloatingSurface(radius: D3Radius.sheet)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - 3D Camera & Free-Look Helpers
 
     private var routeCoordinates: [CLLocationCoordinate2D] {
         route.polyline.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
@@ -447,6 +781,51 @@ struct ActiveNavigationView: View {
         }
         return route.steps.first.map {
             CLLocationCoordinate2D(latitude: $0.startCoordinate.latitude, longitude: $0.startCoordinate.longitude)
+        }
+    }
+
+    private func enterFreeLookMode() {
+        if isFollowingUser {
+            D3Haptics.light()
+            withAnimation(D3Spring.pop) {
+                isFollowingUser = false
+            }
+        }
+        scheduleFreeLookAutoRecenter()
+    }
+
+    private func scheduleFreeLookAutoRecenter() {
+        freeLookResetTask?.cancel()
+        freeLookResetTask = Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if !isFollowingUser && is3DCamera && viewModel.arrivalSummary == nil {
+                    recenterOnUser()
+                }
+            }
+        }
+    }
+
+    private func recenterOnUser() {
+        freeLookResetTask?.cancel()
+        freeLookResetTask = nil
+        D3Haptics.medium()
+        withAnimation(D3Spring.pop) {
+            isFollowingUser = true
+        }
+        updateNavigationCamera(animated: true)
+    }
+
+    private func focusCameraOnArrival(_ coord: Coordinate) {
+        let cam = MapCamera(
+            centerCoordinate: CLLocationCoordinate2D(latitude: coord.latitude, longitude: coord.longitude),
+            distance: 360,
+            heading: 0,
+            pitch: 42
+        )
+        withAnimation(D3Spring.soft) {
+            cameraPosition = .camera(cam)
         }
     }
 
@@ -513,23 +892,6 @@ struct ActiveNavigationView: View {
             await MainActor.run {
                 bandPillPopped = false
             }
-        }
-    }
-
-    private func maneuverSystemImage(for maneuver: ManeuverType) -> String {
-        switch maneuver {
-        case .depart, .straight: return "arrow.up"
-        case .slightRight: return "arrow.up.right"
-        case .right: return "arrow.turn.up.right"
-        case .sharpRight: return "arrow.uturn.right"
-        case .slightLeft: return "arrow.up.left"
-        case .left: return "arrow.turn.up.left"
-        case .sharpLeft: return "arrow.uturn.left"
-        case .uTurnLeft: return "arrow.uturn.left"
-        case .uTurnRight: return "arrow.uturn.right"
-        case .roundabout: return "arrow.triangle.2.circlepath"
-        case .merge: return "arrow.merge"
-        case .arrive: return "flag.checkered"
         }
     }
 

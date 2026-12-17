@@ -329,3 +329,217 @@ enum QuickPOICategory: String, CaseIterable, Identifiable {
         }
     }
 }
+
+// MARK: - Shared Maneuver SF Symbol Helper
+
+enum D3ManeuverIcon {
+    static func systemImage(for maneuver: ManeuverType) -> String {
+        switch maneuver {
+        case .depart, .straight: return "arrow.up"
+        case .slightRight: return "arrow.up.right"
+        case .right: return "arrow.turn.up.right"
+        case .sharpRight: return "arrow.uturn.right"
+        case .slightLeft: return "arrow.up.left"
+        case .left: return "arrow.turn.up.left"
+        case .sharpLeft: return "arrow.uturn.left"
+        case .uTurnLeft: return "arrow.uturn.left"
+        case .uTurnRight: return "arrow.uturn.right"
+        case .roundabout: return "arrow.triangle.2.circlepath"
+        case .merge: return "arrow.merge"
+        case .arrive: return "flag.checkered"
+        }
+    }
+}
+
+// MARK: - Shared Turn-by-Turn List Sheet (Preview & Active Red-Light Peek)
+
+struct TurnListSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    let route: NavigationRoute
+    let currentStepIndex: Int?
+
+    var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 10) {
+                        // Compact route summary pill
+                        HStack(spacing: 10) {
+                            Image(systemName: route.engineUsed == .googleRoutes ? "scooter" : "map.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(p.signal)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Đích: \(route.destinationName)")
+                                    .font(.system(size: 14, weight: .heavy))
+                                    .foregroundStyle(p.textPrimary)
+                                    .lineLimit(1)
+                                Text("\(BandNotificationFormatter.formatMinutes(route.durationSeconds)) • \(BandNotificationFormatter.formatDistanceShort(route.distanceMeters)) • \(route.steps.count) đoạn")
+                                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(13)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .fill(p.bgTray)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .strokeBorder(p.borderSubtle, lineWidth: 1)
+                        )
+
+                        // Turn-by-turn steps
+                        VStack(spacing: 8) {
+                            ForEach(Array(route.steps.enumerated()), id: \.element.id) { idx, step in
+                                turnStepRow(step: step, index: idx, palette: p)
+                                    .id(idx)
+                            }
+
+                            // Arrival destination footer row
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                        .fill(p.emeraldSubtle)
+                                        .frame(width: 38, height: 38)
+                                    Image(systemName: "flag.checkered")
+                                        .font(.system(size: 16, weight: .heavy))
+                                        .foregroundStyle(p.emerald)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Tới đích: \(route.destinationName)")
+                                        .font(.system(size: 14, weight: .heavy))
+                                        .foregroundStyle(p.textPrimary)
+                                        .lineLimit(2)
+                                    if let addr = route.destinationAddress, !addr.isEmpty {
+                                        Text(addr)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(p.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
+                            .background(
+                                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                    .fill(p.bgTray)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                    .strokeBorder(p.emerald.opacity(0.30), lineWidth: 1)
+                            )
+                        }
+                    }
+                    .padding(16)
+                }
+                .scrollIndicators(.hidden)
+                .background(p.bgCanvas.ignoresSafeArea())
+                .onAppear {
+                    if let cur = currentStepIndex, route.steps.indices.contains(cur) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            withAnimation(D3Spring.soft) {
+                                proxy.scrollTo(cur, anchor: .top)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Danh sách khúc cua")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                        .fontWeight(.bold)
+                        .foregroundStyle(p.signal)
+                }
+            }
+        }
+    }
+
+    private func turnStepRow(step: RouteStep, index idx: Int, palette p: D3Palette) -> some View {
+        let isCurrent = currentStepIndex == idx
+        let isUpcomingNext = currentStepIndex.map { idx == $0 + 1 } ?? false
+        let isPast = currentStepIndex.map { idx < $0 } ?? false
+
+        let actionTitle = BandNotificationFormatter.actionTitleCase(for: step.maneuver)
+        let roadHeadline: String = {
+            if let road = step.roadName, !road.isEmpty {
+                return idx == 0 ? "\(actionTitle) trên \(road)" : "\(actionTitle) ra \(road)"
+            }
+            let cleaned = step.instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? actionTitle : cleaned
+        }()
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                    .fill(isCurrent ? p.signal : (isUpcomingNext ? p.signalSubtle : p.bgCard))
+                    .frame(width: 38, height: 38)
+                Image(systemName: D3ManeuverIcon.systemImage(for: step.maneuver))
+                    .font(.system(size: 16, weight: .heavy))
+                    .foregroundStyle(isCurrent ? Color.white : (isUpcomingNext ? p.signal : p.textPrimary))
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(roadHeadline)
+                    .font(.system(size: 14, weight: isCurrent || isUpcomingNext ? .heavy : .bold))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(2)
+
+                HStack(spacing: 6) {
+                    Text(BandNotificationFormatter.formatDistanceShort(step.distanceMeters))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isCurrent ? p.signal : p.textSecondary)
+
+                    if step.durationSeconds >= 45 {
+                        Text("• \(BandNotificationFormatter.formatMinutes(step.durationSeconds))")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(p.textMuted)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if isCurrent {
+                Text("Đang đi")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(p.signal))
+            } else if isUpcomingNext {
+                Text("Sắp rẽ")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(p.amber)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(p.amberSubtle))
+            } else {
+                Text("#\(idx + 1)")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(p.textMuted)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .fill(isCurrent ? p.signalSubtle : p.bgTray)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .strokeBorder(isCurrent ? p.signal : p.borderSubtle, lineWidth: isCurrent ? 1.5 : 1)
+        )
+        .opacity(isPast ? 0.42 : 1.0)
+    }
+}

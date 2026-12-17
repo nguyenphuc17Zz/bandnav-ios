@@ -4,6 +4,16 @@ import Combine
 import CoreLocation
 import UIKit
 
+struct ArrivalSummary: Equatable, Sendable {
+    let destinationName: String
+    let destinationAddress: String
+    let coordinate: Coordinate
+    let totalDistanceMeters: Double
+    let elapsedSeconds: TimeInterval
+    let wasSimulated4x: Bool
+    let wasIdleAutoStop: Bool
+}
+
 @MainActor
 final class NavigationViewModel: ObservableObject {
 
@@ -44,6 +54,7 @@ final class NavigationViewModel: ObservableObject {
     @Published private(set) var liveHeading: Double = 0
     @Published private(set) var bandPulseTick: Int = 0
     @Published private(set) var lastBandPayload: BandAlertPayload?
+    @Published private(set) var arrivalSummary: ArrivalSummary?
     @Published private(set) var isSimulating4x: Bool = false
     @Published private(set) var isRerouting: Bool = false
 
@@ -66,6 +77,7 @@ final class NavigationViewModel: ObservableObject {
     private let routingService = RoutingService()
 
     private var engine: TurnByTurnEngine?
+    private var navigationStartDate: Date?
     private var searchDebounceTask: Task<Void, Never>?
     private var gpsWatchdogTimer: Timer?
     private var lastLockScreenUpdateDate: Date = .distantPast
@@ -421,6 +433,8 @@ final class NavigationViewModel: ObservableObject {
         let navEngine = TurnByTurnEngine(route: route, settings: settings)
         self.engine = navEngine
         self.activeRoute = route
+        self.arrivalSummary = nil
+        self.navigationStartDate = Date()
         self.isSimulating4x = simulate4x
         let initialSnap = navEngine.startSnapshot()
         self.activeSnapshot = initialSnap
@@ -459,8 +473,10 @@ final class NavigationViewModel: ObservableObject {
         }
 
         engine = nil
+        navigationStartDate = nil
         activeRoute = nil
         activeSnapshot = nil
+        arrivalSummary = nil
         liveCoordinate = nil
         isSimulating4x = false
         isRerouting = false
@@ -490,7 +506,68 @@ final class NavigationViewModel: ObservableObject {
         performReroute(from: origin, destinationName: route.destinationName, destinationAddress: route.destinationAddress, destinationCoord: route.destinationCoordinate)
     }
 
+    func dismissArrivalAndReturnHome() {
+        stopNavigation(clearAlerts: false, returnToHome: true)
+    }
+
+    private func completeNavigationWithArrival(route: NavigationRoute, wasIdleAutoStop: Bool) {
+        guard arrivalSummary == nil else { return }
+
+        // Stop GPS & background tracking immediately to preserve iPhone battery
+        simulator.stop()
+        locationService.stopNavigationTracking()
+        stopGPSWatchdog()
+        remoteControl.stop()
+        engine = nil
+        isRerouting = false
+
+        let realElapsed = max(1, Date().timeIntervalSince(navigationStartDate ?? Date()))
+        let displayElapsed = isSimulating4x ? route.durationSeconds : realElapsed
+        arrivalSummary = ArrivalSummary(
+            destinationName: route.destinationName,
+            destinationAddress: route.destinationAddress ?? "",
+            coordinate: route.destinationCoordinate,
+            totalDistanceMeters: route.distanceMeters,
+            elapsedSeconds: displayElapsed,
+            wasSimulated4x: isSimulating4x,
+            wasIdleAutoStop: wasIdleAutoStop
+        )
+    }
+
     // MARK: - Saved Places Management
+
+    func isPlaceSaved(coordinate: Coordinate) -> Bool {
+        savedPlaces.contains { $0.coordinate.distance(to: coordinate) <= 35.0 }
+    }
+
+    func toggleBookmark(for destination: ResolvedDestination) {
+        toggleBookmark(
+            name: destination.name,
+            address: destination.address,
+            coordinate: destination.coordinate
+        )
+    }
+
+    func toggleBookmark(name: String, address: String, coordinate: Coordinate) {
+        if let existingIdx = savedPlaces.firstIndex(where: { $0.coordinate.distance(to: coordinate) <= 35.0 }) {
+            let removed = savedPlaces.remove(at: existingIdx)
+            store.saveSavedPlaces(savedPlaces)
+            showToast("Đã bỏ lưu \"\(removed.name)\"")
+            return
+        }
+
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = cleanName.isEmpty ? "Địa điểm quen" : cleanName
+        let place = SavedPlace(
+            name: title,
+            address: address.isEmpty ? title : address,
+            iconName: "star.fill",
+            coordinate: coordinate
+        )
+        savedPlaces.append(place)
+        store.saveSavedPlaces(savedPlaces)
+        showToast("Đã lưu \"\(title)\" vào Địa điểm quen")
+    }
 
     func addSavedPlace(name: String, iconName: String, input: String, useCurrentLocation: Bool) async throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -581,15 +658,15 @@ final class NavigationViewModel: ObservableObject {
         }
 
         simulator.onFinished = { [weak self] in
-            guard let self else { return }
-            if let route = self.activeRoute, self.engine?.hasArrived == false {
+            guard let self, let route = self.activeRoute else { return }
+            if self.engine?.hasArrived == false && self.arrivalSummary == nil {
                 let arrivedPayload = BandNotificationFormatter.format(
                     event: .arrived(destinationName: route.destinationName, onRoad: route.steps.last?.roadName),
                     settings: self.settings
                 )
                 self.deliverToBandAndVoice(arrivedPayload)
             }
-            self.stopNavigation(clearAlerts: false)
+            self.completeNavigationWithArrival(route: route, wasIdleAutoStop: false)
         }
 
         remoteControl.onNextPressed = { [weak self] in
@@ -645,12 +722,10 @@ final class NavigationViewModel: ObservableObject {
                 destinationAddress: route.destinationAddress,
                 destinationCoord: route.destinationCoordinate
             )
-        case .arrived, .idleAutoStopped:
-            // Keep screen on Home after short pause so user sees completion cleanly
-            Task {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                self.stopNavigation(clearAlerts: false)
-            }
+        case .arrived:
+            completeNavigationWithArrival(route: route, wasIdleAutoStop: false)
+        case .idleAutoStopped:
+            completeNavigationWithArrival(route: route, wasIdleAutoStop: true)
         default:
             break
         }

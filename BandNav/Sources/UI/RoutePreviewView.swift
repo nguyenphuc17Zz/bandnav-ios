@@ -8,6 +8,7 @@ struct RoutePreviewView: View {
 
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var is3DPreview: Bool = true
+    @State private var showTurnList: Bool = false
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
@@ -66,12 +67,33 @@ struct RoutePreviewView: View {
             fitCameraToSelectedRoute(animated: true)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            topFloatingControls(palette: p)
+            VStack(spacing: 8) {
+                topFloatingControls(palette: p)
+                if let toast = viewModel.toastMessage {
+                    Text(toast)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(p.inkText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(p.inkFill))
+                        .shadow(color: p.shadowColor, radius: 10, y: 4)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(D3Spring.soft, value: viewModel.toastMessage)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomBentoDeck(palette: p)
         }
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showTurnList) {
+            if let selected = viewModel.selectedCandidateRoute {
+                TurnListSheet(route: selected, currentStepIndex: nil)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
+            }
+        }
     }
 
     // MARK: - Top Floating Controls
@@ -123,13 +145,16 @@ struct RoutePreviewView: View {
         }
         .padding(.horizontal, 14)
         .padding(.top, 8)
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
     }
 
     // MARK: - Bottom Concentric Bento Deck
 
     private func bottomBentoDeck(palette p: D3Palette) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let isSaved = viewModel.isPlaceSaved(coordinate: destination.coordinate)
+        let isVerifiedPin = destination.source == .googleMapsPin || destination.source == .rawCoordinate
+
+        return VStack(alignment: .leading, spacing: 12) {
             if let banner = viewModel.routingNoticeBanner {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle.fill")
@@ -147,40 +172,90 @@ struct RoutePreviewView: View {
                 )
             }
 
-            // Destination Header + Pin Verification Badge
-            VStack(alignment: .leading, spacing: 4) {
-                Text(destination.name)
-                    .font(.system(size: 19, weight: .heavy))
-                    .foregroundStyle(p.textPrimary)
-                    .lineLimit(2)
+            // Destination Header + 1-Tap Bookmark + Pin Badge + Turn List Button
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(destination.name)
+                            .font(.system(size: 19, weight: .heavy))
+                            .foregroundStyle(p.textPrimary)
+                            .lineLimit(2)
 
-                if !destination.address.isEmpty {
-                    Text(destination.address)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(p.textSecondary)
-                        .lineLimit(2)
+                        if !destination.address.isEmpty {
+                            Text(destination.address)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.textSecondary)
+                                .lineLimit(2)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    // 1-tap Bookmark into Địa điểm quen
+                    Button {
+                        if isSaved {
+                            D3Haptics.light()
+                        } else {
+                            D3Haptics.success()
+                        }
+                        viewModel.toggleBookmark(for: destination)
+                    } label: {
+                        Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(isSaved ? p.signal : p.textSecondary)
+                            .frame(width: 38, height: 38)
+                            .background(
+                                RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                    .fill(isSaved ? p.signalSubtle : p.bgTray)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                    .strokeBorder(isSaved ? p.signal.opacity(0.35) : p.borderSubtle, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(D3TactileButtonStyle())
+                    .accessibilityLabel(isSaved ? "Bỏ lưu địa điểm quen" : "Lưu vào địa điểm quen")
                 }
 
                 HStack(spacing: 8) {
-                    let isVerifiedPin = destination.source == .googleMapsPin || destination.source == .rawCoordinate
                     HStack(spacing: 5) {
                         Image(systemName: isVerifiedPin ? "checkmark.seal.fill" : "mappin.and.ellipse")
                             .font(.system(size: 11, weight: .bold))
-                        Text("\(destination.source.rawValue) • \(String(format: "%.5f, %.5f", destination.coordinate.latitude, destination.coordinate.longitude))")
+                        Text("\(destination.source.rawValue) • \(String(format: "%.4f, %.4f", destination.coordinate.latitude, destination.coordinate.longitude))")
                             .font(.system(size: 11, weight: .bold))
                             .monospacedDigit()
                             .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                     }
                     .foregroundStyle(isVerifiedPin ? p.emerald : p.textSecondary)
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 5)
                     .background(
                         Capsule().fill(isVerifiedPin ? p.emeraldSubtle : p.bgTray)
                     )
 
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+
+                    if let sel = viewModel.selectedCandidateRoute, !sel.steps.isEmpty {
+                        Button {
+                            D3Haptics.light()
+                            showTurnList = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "list.bullet")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text("Xem \(sel.steps.count) bước")
+                                    .font(.system(size: 11, weight: .heavy))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(p.signal)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(p.signalSubtle))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+                    }
                 }
-                .padding(.top, 2)
             }
 
             // Candidate Route Cards (Zero AI blue tint on text!)
