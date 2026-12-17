@@ -53,37 +53,29 @@ public enum BandNotificationFormatter {
             let prefix = sym.isEmpty ? "" : "\(sym) "
             return BandAlertPayload(
                 title: "\(prefix)LỆCH ĐƯỜNG",
-                body: "Đang tự tìm đường mới…",
+                body: "Đang tìm đường mới…",
                 speechText: "Bạn đã đi lệch đường, đang tính lại lộ trình."
             )
         case .gpsLost:
             return BandAlertPayload(
-                title: "! MẤT TÍN HIỆU GPS",
-                body: "Đang vào hầm hoặc khuất sóng.\nChạy tiếp để tự bắt lại.",
+                title: "! MẤT GPS",
+                body: "Chạy tiếp để tự bắt lại",
                 speechText: "Mất tín hiệu GPS, vui lòng tiếp tục di chuyển."
             )
         case .arrived(let destinationName, let onRoad):
             let sym = symbol(for: .arrive, style: settings.symbolStyle)
             let prefix = sym.isEmpty ? "" : "\(sym) "
-            var lines: [String] = []
-            if let onRoad, !onRoad.isEmpty {
-                lines.append("Trên: \(onRoad)")
-            }
-            lines.append("Đích: \(destinationName)")
-            lines.append("Đã tự tắt GPS tiết kiệm pin")
             let roadSpoken = onRoad.map { " trên \($0)" } ?? ""
             return BandAlertPayload(
-                title: "\(prefix)ĐÃ TỚI NƠI",
-                body: lines.joined(separator: "\n"),
+                title: "\(prefix)TỚI ĐÍCH",
+                body: destinationName,
                 speechText: "Bạn đã đến \(destinationName)\(roadSpoken). Kết thúc dẫn đường."
             )
         case .idleAutoStopped(let nearDestination):
-            let reason = nearDestination
-                ? "Bạn đã dừng gần đích hơn 3 phút."
-                : "Bạn đã đứng yên hơn 10 phút."
+            let reason = nearDestination ? "Đã dừng gần đích" : "Đứng yên quá 10 phút"
             return BandAlertPayload(
                 title: "■ ĐÃ TỰ DỪNG",
-                body: "\(reason)\nĐã tắt GPS để tiết kiệm pin.",
+                body: "\(reason) • Đã tắt GPS",
                 speechText: "Đã tự động dừng dẫn đường để tiết kiệm pin."
             )
         }
@@ -109,26 +101,26 @@ public enum BandNotificationFormatter {
         switch style {
         case .unicode:
             return BandAlertPayload(
-                title: "250m → QUẸO PHẢI",
-                body: "Mũi tên chuẩn: ↑ → ← ↗ ↖ ↺ ◎\nTrên: Điện Biên Phủ\nRa: Nguyễn Thị Minh Khai",
+                title: "→ PHẢI • 250m",
+                body: "Vào: Nguyễn Thị Minh Khai\n↑ → ← ↗ ↖ ↺ ◎",
                 speechText: "Kiểm tra hiển thị bộ mũi tên chuẩn trên vòng tay."
             )
         case .emoji:
             return BandAlertPayload(
-                title: "250m ➡️ QUẸO PHẢI",
-                body: "Emoji: ⬆️ ➡️ ⬅️ 🔄 🏁\nTrên: Điện Biên Phủ\nRa: Nguyễn Thị Minh Khai",
+                title: "➡️ PHẢI • 250m",
+                body: "Vào: Nguyễn Thị Minh Khai\n⬆️ ➡️ ⬅️ 🔄 🏁",
                 speechText: "Kiểm tra hiển thị biểu tượng màu trên vòng tay."
             )
         case .textOnly:
             return BandAlertPayload(
-                title: "250m QUẸO PHẢI",
-                body: "Thuần chữ VN (0 lỗi font)\nTrên: Điện Biên Phủ\nRa: Nguyễn Thị Minh Khai",
+                title: "PHẢI • 250m",
+                body: "Vào: Nguyễn Thị Minh Khai\nThuần chữ VN (0 lỗi font)",
                 speechText: "Kiểm tra hiển thị thuần chữ tiếng Việt trên vòng tay."
             )
         }
     }
 
-    // MARK: - Core Turn Formatting
+    // MARK: - Core Turn Formatting (Ultra-Minimal 2-Line Glanceable Cards for Band 11 Pro)
 
     private static func formatTurn(
         snapshot: NavigationSnapshot,
@@ -140,47 +132,48 @@ public enum BandNotificationFormatter {
         let distText = formatDistanceShort(snapshot.distanceToTurnMeters)
         let style = settings.symbolStyle
         let sym = symbol(for: snapshot.upcomingManeuver, style: style)
-        let actionUpper = actionUppercase(for: snapshot.upcomingManeuver)
-        let ngaySuffix = imminent && snapshot.upcomingManeuver != .arrive ? " NGAY" : ""
+        let symPart = sym.isEmpty ? "" : "\(sym) "
+        let shortAction = actionUltraShort(for: snapshot.upcomingManeuver)
 
+        // Direction FIRST so the eye catches Left/Right in 0.1s on a narrow 286px wrist screen!
         let title: String
         if snapshot.upcomingManeuver == .arrive {
-            let symPart = sym.isEmpty ? "" : "\(sym) "
-            title = "\(distText) \(symPart)TỚI ĐÍCH"
+            title = "\(symPart)TỚI ĐÍCH • \(distText)"
+        } else if imminent {
+            title = "\(symPart)\(shortAction) NGAY! \(distText)"
         } else {
-            let symPart = sym.isEmpty ? "" : "\(sym) "
-            title = "\(distText) \(symPart)\(actionUpper)\(ngaySuffix)"
+            title = "\(symPart)\(shortAction) • \(distText)"
         }
 
-        // Body lines: Trên -> Ra -> Next / Double-Turn look-ahead
+        // Ultra-clean Body (MAX 1-2 short lines — zero clutter from previous road name during turns!)
         var lines: [String] = []
-        let cleanOn = cleanName(snapshot.onRoadName)
         let cleanTo = cleanName(snapshot.toRoadName)
 
-        if let onRoad = cleanOn, onRoad.caseInsensitiveCompare(cleanTo ?? "") != .orderedSame {
-            lines.append("Trên: \(onRoad)")
-        }
         if let toRoad = cleanTo {
-            let label = snapshot.upcomingManeuver == .arrive ? "Đích" : "Ra"
-            lines.append("\(label): \(toRoad)")
+            if snapshot.upcomingManeuver == .arrive {
+                lines.append(toRoad)
+            } else {
+                lines.append("Vào: \(toRoad)")
+            }
         }
 
         if let lookAhead = snapshot.lookAheadTurn {
             let laDist = formatDistanceShort(lookAhead.distanceMeters)
             let laSym = symbol(for: lookAhead.maneuver, style: style)
-            let laSymPart = laSym.isEmpty ? "" : "\(laSym) "
-            let laVerb = actionTitleCase(for: lookAhead.maneuver)
-            let laRoad = cleanName(lookAhead.roadName).map { " \($0)" } ?? ""
-            lines.append("Sau \(laDist) \(laSymPart)\(laVerb)\(laRoad)!")
+            let laRoad = cleanName(lookAhead.roadName)
+            if !laSym.isEmpty, let laRoad {
+                lines.append("Sau \(laDist) \(laSym) \(laRoad)")
+            } else {
+                let laSymPart = laSym.isEmpty ? "" : "\(laSym) "
+                let laVerb = actionTitleCase(for: lookAhead.maneuver)
+                let roadPart = laRoad.map { " \($0)" } ?? ""
+                lines.append("Sau \(laDist) \(laSymPart)\(laVerb)\(roadPart)")
+            }
         } else if isStart {
-            lines.append("Tổng: \(formatDistanceShort(snapshot.remainingRouteMeters)) • \(formatMinutes(snapshot.remainingDurationSeconds))")
-        } else if let nextLen = snapshot.nextSegmentLengthMeters, nextLen >= 150, snapshot.upcomingManeuver != .arrive {
-            lines.append("Sau đó đi thẳng \(formatDistanceShort(nextLen))")
-        } else if snapshot.remainingRouteMeters > snapshot.distanceToTurnMeters + 40 {
-            lines.append("Còn \(formatDistanceShort(snapshot.remainingRouteMeters)) tới đích")
+            lines.append("\(formatDistanceShort(snapshot.remainingRouteMeters)) • \(formatMinutes(snapshot.remainingDurationSeconds))")
         }
 
-        // Speech sentence: "Đi tiếp 250 mét trên Điện Biên Phủ, rồi quẹo phải ra Nguyễn Thị Minh Khai."
+        // Speech sentence keeps full natural Vietnamese phrasing for headphones
         let speech = buildSpeechSentence(snapshot: snapshot, imminent: imminent, isStart: isStart)
 
         // Double pulse ONLY at imminent milestone for left / sharp left / u-turn
@@ -189,8 +182,8 @@ public enum BandNotificationFormatter {
             settings.doublePulseLeftUTurn &&
             snapshot.upcomingManeuver.requiresDoublePulseAtImminent
 
-        let secondTitle: String? = shouldDoublePulse ? "\(sym.isEmpty ? "" : "\(sym) ")\(actionUpper) NGAY" : nil
-        let secondBody: String? = shouldDoublePulse ? (cleanTo.map { "Ra: \($0)" } ?? "Chuẩn bị quẹo ngay") : nil
+        let secondTitle: String? = shouldDoublePulse ? "\(symPart)\(shortAction) NGAY!" : nil
+        let secondBody: String? = shouldDoublePulse ? (cleanTo.map { "Vào: \($0)" } ?? "Quẹo ngay") : nil
 
         return BandAlertPayload(
             title: title,
@@ -207,26 +200,15 @@ public enum BandNotificationFormatter {
         let style = settings.symbolStyle
         let upSym = symbol(for: .straight, style: style)
         let upPart = upSym.isEmpty ? "" : "\(upSym) "
-        let title = "\(upPart)ĐI THẲNG \(distText)"
+        let title = "\(upPart)THẲNG • \(distText)"
 
         var lines: [String] = []
         let cleanOn = cleanName(snapshot.onRoadName)
         let cleanTo = cleanName(snapshot.toRoadName)
         if let onRoad = cleanOn {
-            lines.append("Trên: \(onRoad)")
+            lines.append(onRoad)
         }
-
-        if snapshot.upcomingManeuver == .arrive {
-            let arrSym = symbol(for: .arrive, style: style)
-            let arrPart = arrSym.isEmpty ? "" : "\(arrSym) "
-            lines.append("Rồi \(arrPart)Tới \(cleanTo ?? snapshot.destinationName)")
-        } else {
-            let turnSym = symbol(for: snapshot.upcomingManeuver, style: style)
-            let turnPart = turnSym.isEmpty ? "" : "\(turnSym) "
-            let turnVerb = actionTitleCase(for: snapshot.upcomingManeuver)
-            let toPart = cleanTo.map { " \($0)" } ?? ""
-            lines.append("Rồi \(turnPart)\(turnVerb)\(toPart)")
-        }
+        lines.append(nextTurnShortLine(snapshot: snapshot, cleanTo: cleanTo, style: style))
 
         let enteredSpoken = cleanOn.map { "Đã vào \($0). " } ?? ""
         let toSpoken = cleanTo.map { " ra \($0)" } ?? ""
@@ -249,20 +231,18 @@ public enum BandNotificationFormatter {
         let style = settings.symbolStyle
         let upSym = symbol(for: .straight, style: style)
         let upPart = upSym.isEmpty ? "" : "\(upSym) "
-        let title = "\(upPart)ĐI THẲNG \(distText)"
+        let title = "\(upPart)THẲNG • \(distText)"
 
         var lines: [String] = []
-        if let onRoad = cleanName(snapshot.onRoadName) {
-            lines.append("Trên: \(onRoad)")
+        let cleanOn = cleanName(snapshot.onRoadName)
+        let cleanTo = cleanName(snapshot.toRoadName)
+        if let onRoad = cleanOn {
+            lines.append(onRoad)
         }
-        let turnSym = symbol(for: snapshot.upcomingManeuver, style: style)
-        let turnSymPart = turnSym.isEmpty ? "" : "\(turnSym) "
-        let turnVerb = actionTitleCase(for: snapshot.upcomingManeuver)
-        let toRoad = cleanName(snapshot.toRoadName).map { " \($0)" } ?? ""
-        lines.append("Rồi \(turnSymPart)\(turnVerb)\(toRoad)")
+        lines.append(nextTurnShortLine(snapshot: snapshot, cleanTo: cleanTo, style: style))
 
-        let onSpoken = cleanName(snapshot.onRoadName).map { " trên \($0)" } ?? ""
-        let toSpoken = cleanName(snapshot.toRoadName).map { " ra \($0)" } ?? ""
+        let onSpoken = cleanOn.map { " trên \($0)" } ?? ""
+        let toSpoken = cleanTo.map { " ra \($0)" } ?? ""
         let speech = "Đi thẳng tiếp \(formatDistanceSpoken(snapshot.distanceToTurnMeters))\(onSpoken), rồi \(actionSpoken(for: snapshot.upcomingManeuver))\(toSpoken)."
 
         return BandAlertPayload(
@@ -270,6 +250,22 @@ public enum BandNotificationFormatter {
             body: lines.joined(separator: "\n"),
             speechText: speech
         )
+    }
+
+    private static func nextTurnShortLine(snapshot: NavigationSnapshot, cleanTo: String?, style: SymbolStyle) -> String {
+        if snapshot.upcomingManeuver == .arrive {
+            let arrSym = symbol(for: .arrive, style: style)
+            let arrPart = arrSym.isEmpty ? "" : "\(arrSym) "
+            return "Rồi \(arrPart)\(cleanTo ?? snapshot.destinationName)"
+        }
+        let turnSym = symbol(for: snapshot.upcomingManeuver, style: style)
+        if !turnSym.isEmpty, let toRoad = cleanTo {
+            return "Rồi \(turnSym) \(toRoad)"
+        }
+        let turnPart = turnSym.isEmpty ? "" : "\(turnSym) "
+        let turnVerb = actionTitleCase(for: snapshot.upcomingManeuver)
+        let toPart = cleanTo.map { " \($0)" } ?? ""
+        return "Rồi \(turnPart)\(turnVerb)\(toPart)"
     }
 
     // MARK: - Speech & String Helpers
@@ -324,6 +320,25 @@ public enum BandNotificationFormatter {
             case .uTurnLeft, .uTurnRight, .roundabout: return "🔄"
             case .arrive: return "🏁"
             }
+        }
+    }
+
+    /// Ultra-short uppercase label designed specifically for Huawei Band 11 Pro's narrow 286px screen.
+    public static func actionUltraShort(for maneuver: ManeuverType) -> String {
+        switch maneuver {
+        case .depart, .straight: return "THẲNG"
+        case .slightRight: return "CHẾCH PHẢI"
+        case .right: return "PHẢI"
+        case .sharpRight: return "GẮT PHẢI"
+        case .slightLeft: return "CHẾCH TRÁI"
+        case .left: return "TRÁI"
+        case .sharpLeft: return "GẮT TRÁI"
+        case .uTurnLeft, .uTurnRight: return "QUAY ĐẦU"
+        case .roundabout(let exit):
+            if let exit { return "LỐI \(exit)" }
+            return "VÒNG XUYẾN"
+        case .merge: return "NHẬP LÀN"
+        case .arrive: return "TỚI ĐÍCH"
         }
     }
 

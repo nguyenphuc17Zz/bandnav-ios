@@ -227,8 +227,8 @@ final class BandNavCoreTests: XCTestCase {
         if let imminentEvent = t3.events.first(where: { if case .imminent = $0 { return true }; return false }) {
             let payload = BandNotificationFormatter.format(event: imminentEvent, settings: settings)
             XCTAssertTrue(payload.doublePulse, "Imminent left turn must trigger double pulse")
-            XCTAssertTrue(payload.body.contains("Trên: Nguyễn Thị Minh Khai"))
-            XCTAssertTrue(payload.body.contains("Ra: Trương Định"))
+            XCTAssertTrue(payload.title.hasPrefix("← TRÁI NGAY!"))
+            XCTAssertTrue(payload.body.contains("Vào: Trương Định"))
         } else {
             XCTFail("Expected imminent left turn event on short step 1")
         }
@@ -348,23 +348,22 @@ final class BandNavCoreTests: XCTestCase {
         var settings = NavSettings()
         settings.symbolStyle = .unicode
         let prep = BandNotificationFormatter.format(event: .prepare(snap), settings: settings)
-        XCTAssertEqual(prep.title, "250m ← QUẸO TRÁI")
+        XCTAssertEqual(prep.title, "← TRÁI • 250m")
         XCTAssertFalse(prep.doublePulse, "Prepare milestone must NOT double pulse")
-        XCTAssertTrue(prep.body.contains("Trên: Điện Biên Phủ"))
-        XCTAssertTrue(prep.body.contains("Ra: Nguyễn Thị Minh Khai"))
-        XCTAssertTrue(prep.body.contains("Sau 40m → Quẹo phải Lê Lợi!"))
+        XCTAssertTrue(prep.body.contains("Vào: Nguyễn Thị Minh Khai"))
+        XCTAssertTrue(prep.body.contains("Sau 40m → Lê Lợi"))
 
         let imm = BandNotificationFormatter.format(event: .imminent(snap), settings: settings)
         XCTAssertTrue(imm.doublePulse, "Imminent left turn MUST double pulse")
-        XCTAssertTrue(imm.title.contains("NGAY"))
+        XCTAssertEqual(imm.title, "← TRÁI NGAY! 250m")
 
         settings.symbolStyle = .emoji
         let emojiPayload = BandNotificationFormatter.format(event: .prepare(snap), settings: settings)
-        XCTAssertTrue(emojiPayload.title.contains("⬅️"))
+        XCTAssertTrue(emojiPayload.title.hasPrefix("⬅️ TRÁI"))
 
         settings.symbolStyle = .textOnly
         let textPayload = BandNotificationFormatter.format(event: .prepare(snap), settings: settings)
-        XCTAssertEqual(textPayload.title, "250m QUẸO TRÁI")
+        XCTAssertEqual(textPayload.title, "TRÁI • 250m")
     }
 
     func testGoogleQuotaSoftCapAndMonthlyReset() {
@@ -509,9 +508,9 @@ final class BandNavCoreTests: XCTestCase {
         XCTAssertEqual(postTurn.snapshot.currentStepIndex, 1)
         if let confirmEvent = postTurn.events.first(where: { if case .postTurnConfirmed = $0 { return true }; return false }) {
             let card = BandNotificationFormatter.format(event: confirmEvent, settings: NavSettings())
-            XCTAssertTrue(card.title.contains("ĐI THẲNG"))
-            XCTAssertTrue(card.body.contains("Trên: Phan Văn Trị"))
-            XCTAssertTrue(card.body.contains("Quang Trung"))
+            XCTAssertTrue(card.title.hasPrefix("↑ THẲNG • "))
+            XCTAssertTrue(card.body.contains("Phan Văn Trị"))
+            XCTAssertTrue(card.body.contains("Rồi ← Quang Trung"))
         } else {
             XCTFail("Expected postTurnConfirmed right after turning onto a long new road")
         }
