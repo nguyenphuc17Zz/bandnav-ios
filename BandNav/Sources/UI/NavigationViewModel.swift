@@ -678,12 +678,10 @@ final class NavigationViewModel: ObservableObject {
         locationService.onLocationUpdate = { [weak self] location in
             guard let self, !self.isSimulating4x else { return }
             let coord = Coordinate(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude)
-            if location.course >= 0 {
-                self.liveHeading = location.course
-            }
             self.feedEngine(
                 coordinate: coord,
                 speedMps: location.speed,
+                courseDegrees: location.course,
                 accuracy: location.horizontalAccuracy,
                 timestamp: location.timestamp
             )
@@ -691,8 +689,13 @@ final class NavigationViewModel: ObservableObject {
 
         simulator.onSimulatedFix = { [weak self] coord, speedMps, bearing, date in
             guard let self, self.isSimulating4x else { return }
-            self.liveHeading = bearing
-            self.feedEngine(coordinate: coord, speedMps: speedMps, accuracy: 5.0, timestamp: date)
+            self.feedEngine(
+                coordinate: coord,
+                speedMps: speedMps,
+                courseDegrees: bearing,
+                accuracy: 5.0,
+                timestamp: date
+            )
         }
 
         simulator.onFinished = { [weak self] in
@@ -718,20 +721,35 @@ final class NavigationViewModel: ObservableObject {
             self.settings.voiceMode = (self.settings.voiceMode == .off) ? .headphonesOnly : .off
             let msg = self.settings.voiceMode == .off ? "Đã tắt giọng nói" : "Đã bật giọng nói tai nghe"
             let feedback = BandAlertPayload(title: "🎧 GIỌNG NÓI", body: msg, speechText: msg)
-            self.notifier.send(feedback)
+            self.notifier.send(feedback, replacePrevious: false)
         }
     }
 
-    private func feedEngine(coordinate: Coordinate, speedMps: Double, accuracy: Double, timestamp: Date) {
+    private func feedEngine(
+        coordinate: Coordinate,
+        speedMps: Double,
+        courseDegrees: Double,
+        accuracy: Double,
+        timestamp: Date
+    ) {
         guard let engine, let route = activeRoute else { return }
-        liveCoordinate = coordinate
         let tick = engine.processLocation(
             coordinate,
             speedMetersPerSecond: speedMps,
+            courseDegrees: courseDegrees,
             horizontalAccuracy: accuracy,
             timestamp: timestamp
         )
         activeSnapshot = tick.snapshot
+        // Road-snapped coordinate glides smoothly on the blue centerline just like Google Maps!
+        liveCoordinate = tick.snapshot.snappedCoordinate ?? coordinate
+
+        // Road-locked 3D camera heading prevents red-light compass spinning and glides around corners
+        if let roadBearing = tick.snapshot.matchedRoadBearing {
+            liveHeading = blendHeading(current: liveHeading, target: roadBearing, alpha: speedMps < 2.0 ? 0.45 : 0.65)
+        } else if courseDegrees >= 0 && speedMps >= 1.8 {
+            liveHeading = blendHeading(current: liveHeading, target: courseDegrees, alpha: 0.6)
+        }
 
         // Update Lock Screen info periodically if Remote Control is enabled
         if remoteControl.isActive && timestamp.timeIntervalSince(lastLockScreenUpdateDate) >= 2.0 {
@@ -746,6 +764,11 @@ final class NavigationViewModel: ObservableObject {
         for event in tick.events {
             handleEngineEvent(event, route: route)
         }
+    }
+
+    private func blendHeading(current: Double, target: Double, alpha: Double) -> Double {
+        let delta = Coordinate.turnDelta(from: current, to: target)
+        return (current + delta * alpha + 360.0).truncatingRemainder(dividingBy: 360.0)
     }
 
     private func handleEngineEvent(_ event: NavigationEvent, route: NavigationRoute) {

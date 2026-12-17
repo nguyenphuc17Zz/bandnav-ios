@@ -30,6 +30,46 @@ public struct NavigationSnapshot: Equatable, Sendable {
     public let isOffRoute: Bool
     public let prepareThresholdMeters: Double
     public let imminentThresholdMeters: Double
+    public let snappedCoordinate: Coordinate?
+    public let matchedRoadBearing: Double?
+
+    public init(
+        currentStepIndex: Int,
+        totalSteps: Int,
+        upcomingManeuver: ManeuverType,
+        onRoadName: String?,
+        toRoadName: String?,
+        destinationName: String,
+        distanceToTurnMeters: Double,
+        nextSegmentLengthMeters: Double?,
+        remainingRouteMeters: Double,
+        remainingDurationSeconds: Double,
+        speedMetersPerSecond: Double,
+        lookAheadTurn: LookAheadTurn?,
+        isOffRoute: Bool,
+        prepareThresholdMeters: Double,
+        imminentThresholdMeters: Double,
+        snappedCoordinate: Coordinate? = nil,
+        matchedRoadBearing: Double? = nil
+    ) {
+        self.currentStepIndex = currentStepIndex
+        self.totalSteps = totalSteps
+        self.upcomingManeuver = upcomingManeuver
+        self.onRoadName = onRoadName
+        self.toRoadName = toRoadName
+        self.destinationName = destinationName
+        self.distanceToTurnMeters = distanceToTurnMeters
+        self.nextSegmentLengthMeters = nextSegmentLengthMeters
+        self.remainingRouteMeters = remainingRouteMeters
+        self.remainingDurationSeconds = remainingDurationSeconds
+        self.speedMetersPerSecond = speedMetersPerSecond
+        self.lookAheadTurn = lookAheadTurn
+        self.isOffRoute = isOffRoute
+        self.prepareThresholdMeters = prepareThresholdMeters
+        self.imminentThresholdMeters = imminentThresholdMeters
+        self.snappedCoordinate = snappedCoordinate
+        self.matchedRoadBearing = matchedRoadBearing
+    }
 
     public var speedKmh: Double {
         max(0, speedMetersPerSecond * 3.6)
@@ -54,7 +94,7 @@ public struct NavigationTickResult: Equatable, Sendable {
     public let events: [NavigationEvent]
 }
 
-// MARK: - TurnByTurnEngine
+// MARK: - TurnByTurnEngine (Google Maps / Mapbox Continuous 1D Viterbi Map-Matching)
 
 /// Pure, deterministic state machine for Vietnamese motorbike turn-by-turn guidance.
 public final class TurnByTurnEngine {
@@ -75,12 +115,14 @@ public final class TurnByTurnEngine {
         public static let activeMidCountdownMeters: Double = 125.0
         public static let movingMinSpeedMps: Double = 1.2 // ~4.3 km/h (silent while stopped at red lights)
 
-        public static let offRouteDistanceMeters: Double = 55.0
+        public static let offRouteMinMeters: Double = 38.0
+        public static let offRouteMaxMeters: Double = 65.0
         public static let offRouteRequiredConsecutiveFixes: Int = 3
+        public static let wrongWayRequiredConsecutiveFixes: Int = 3
+        public static let roadSnapMaxDistanceMeters: Double = 28.0
         public static let rerouteCooldownSeconds: TimeInterval = 20.0
 
         public static let arrivalRadiusMeters: Double = 25.0
-        public static let stepAdvanceEndRadiusMeters: Double = 28.0
         public static let gpsLostTimeoutSeconds: TimeInterval = 30.0
 
         public static let idleAnchorRadiusMeters: Double = 20.0
@@ -97,6 +139,10 @@ public final class TurnByTurnEngine {
     public private(set) var hasArrived: Bool = false
     public private(set) var hasAutoStopped: Bool = false
 
+    private var geometryIndex: RouteGeometryIndex
+    private var lastMatchedProgressMeters: Double?
+    private var lastMatchResult: RouteMatchResult?
+
     private var hasStarted: Bool = false
     private var firedPostTurnForStep: Set<Int> = []
     private var firedPrepareForStep: Set<Int> = []
@@ -105,6 +151,7 @@ public final class TurnByTurnEngine {
     private var lastStraightHeartbeatRemaining: Double?
 
     private var consecutiveOffRouteCount: Int = 0
+    private var consecutiveWrongWayCount: Int = 0
     private var lastRerouteRequestDate: Date?
 
     private var lastValidFixDate: Date?
@@ -116,12 +163,17 @@ public final class TurnByTurnEngine {
     public init(route: NavigationRoute, settings: NavSettings = NavSettings()) {
         self.route = route
         self.settings = settings
+        self.geometryIndex = RouteGeometryIndex(route: route)
+        self.currentStepIndex = Self.firstRideableStepIndex(in: route)
     }
 
     /// Replace active route (e.g., after re-route) while preserving reroute cooldown timestamp.
     public func updateRoute(_ newRoute: NavigationRoute, now: Date = Date()) {
         self.route = newRoute
-        self.currentStepIndex = 0
+        self.geometryIndex = RouteGeometryIndex(route: newRoute)
+        self.currentStepIndex = Self.firstRideableStepIndex(in: newRoute)
+        self.lastMatchedProgressMeters = nil
+        self.lastMatchResult = nil
         self.hasArrived = false
         self.hasAutoStopped = false
         self.hasStarted = false
@@ -131,6 +183,7 @@ public final class TurnByTurnEngine {
         self.firedImminentForStep.removeAll()
         self.lastStraightHeartbeatRemaining = nil
         self.consecutiveOffRouteCount = 0
+        self.consecutiveWrongWayCount = 0
         self.lastRerouteRequestDate = now
     }
 
@@ -139,7 +192,6 @@ public final class TurnByTurnEngine {
         if !settings.speedAdaptiveMilestones {
             return (settings.fixedPrepareMeters, settings.fixedImminentMeters)
         }
-        // When speed is unknown (<0) or stationary (~0), fall back cleanly to sensible urban scooter speed (~30 km/h)
         let effectiveSpeed = speedMps > 1.5 ? speedMps : 8.33
         let prepare = max(
             Constants.prepareMinMeters,
@@ -154,26 +206,45 @@ public final class TurnByTurnEngine {
 
     /// Build initial snapshot when starting navigation before the first GPS fix moves.
     public func startSnapshot() -> NavigationSnapshot {
-        let firstCoord = route.steps.first?.startCoordinate ?? route.destinationCoordinate
+        let startIdx = min(currentStepIndex, max(0, route.steps.count - 1))
+        let firstCoord = route.steps.indices.contains(startIdx)
+            ? route.steps[startIdx].startCoordinate
+            : route.destinationCoordinate
+        let initialMatch = geometryIndex.match(
+            coordinate: firstCoord,
+            courseDegrees: -1.0,
+            speedMps: 8.33,
+            lastProgressMeters: nil,
+            lastStepIndex: startIdx,
+            elapsedSeconds: 1.0
+        )
         return buildSnapshot(
             at: firstCoord,
+            match: initialMatch,
             speedMps: 8.33,
             isOffRoute: false
         )
     }
 
-    /// Process a live or simulated GPS fix.
+    /// Process a live or simulated GPS fix using Google Maps / Mapbox-style Viterbi map-matching.
     public func processLocation(
         _ coordinate: Coordinate,
         speedMetersPerSecond rawSpeed: Double,
+        courseDegrees: Double = -1.0,
         horizontalAccuracy: Double = 10.0,
         timestamp: Date = Date()
     ) -> NavigationTickResult {
         let speedMps = max(0.0, rawSpeed)
+        let elapsedSinceLastFix = lastValidFixDate.map { max(0.2, timestamp.timeIntervalSince($0)) } ?? 1.0
 
         // Ignore wildly inaccurate fixes (> 65m), unless we have never started yet
         if horizontalAccuracy > 65.0 && hasStarted {
-            let snap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: consecutiveOffRouteCount > 0)
+            let snap = buildSnapshot(
+                at: coordinate,
+                match: lastMatchResult,
+                speedMps: speedMps,
+                isOffRoute: consecutiveOffRouteCount > 0
+            )
             return NavigationTickResult(snapshot: snap, events: [])
         }
 
@@ -181,7 +252,7 @@ public final class TurnByTurnEngine {
         gpsLostAlertFired = false
 
         if hasArrived || hasAutoStopped || route.steps.isEmpty {
-            let snap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
+            let snap = buildSnapshot(at: coordinate, match: lastMatchResult, speedMps: speedMps, isOffRoute: false)
             return NavigationTickResult(snapshot: snap, events: [])
         }
 
@@ -193,7 +264,7 @@ public final class TurnByTurnEngine {
             (currentStepIndex >= max(0, route.steps.count - 2) || route.distanceMeters <= 120) {
             hasArrived = true
             let onRoad = route.steps.last?.roadName
-            let snap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
+            let snap = buildSnapshot(at: coordinate, match: lastMatchResult, speedMps: speedMps, isOffRoute: false)
             events.append(.arrived(destinationName: route.destinationName, onRoad: onRoad))
             return NavigationTickResult(snapshot: snap, events: events)
         }
@@ -206,58 +277,96 @@ public final class TurnByTurnEngine {
             timestamp: timestamp
         ) {
             hasAutoStopped = true
-            let snap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
+            let snap = buildSnapshot(at: coordinate, match: lastMatchResult, speedMps: speedMps, isOffRoute: false)
             events.append(idleEvent)
             return NavigationTickResult(snapshot: snap, events: events)
         }
 
-        // 3. Snap/advance step BEFORE emitting start announcement so we never announce a stale turn already behind the rider
-        let justStarted = !hasStarted
-        let previousStepIndex = currentStepIndex
-        advanceStepIfNeeded(for: coordinate)
-        let didAdvanceStep = currentStepIndex > previousStepIndex
+        // 3. Continuous 1D Viterbi Map-Matching (distance + heading + physical continuity)
+        let match = geometryIndex.match(
+            coordinate: coordinate,
+            courseDegrees: courseDegrees,
+            speedMps: speedMps,
+            lastProgressMeters: lastMatchedProgressMeters,
+            lastStepIndex: currentStepIndex,
+            elapsedSeconds: elapsedSinceLastFix
+        )
 
-        // 4. Emit start announcement on first fix (reflecting the actual current step!)
-        if justStarted {
-            hasStarted = true
-            let startSnap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
-            events.append(.started(startSnap))
-            // Initialize straight heartbeat anchor so we don't immediately re-fire
-            let minSeg = settings.activeTrackingCountdown
-                ? Constants.activeCountdownMinSegmentMeters
-                : Constants.straightHeartbeatMinSegmentMeters
-            if startSnap.distanceToTurnMeters >= minSeg {
-                lastStraightHeartbeatRemaining = startSnap.distanceToTurnMeters
-            }
-        }
-
-        // 5. Evaluate off-route against entire route polyline
-        let routeProjection = PolylineDecoder.project(coordinate, onto: route.polyline)
-        let isOffRoute = routeProjection.distanceMeters > Constants.offRouteDistanceMeters
+        // 4. Dynamic accuracy-adaptive off-route threshold (Google Maps style: 38m..65m)
+        let dynamicOffRouteThreshold = max(
+            Constants.offRouteMinMeters,
+            min(Constants.offRouteMaxMeters, max(0.0, horizontalAccuracy) * 1.5 + 22.0)
+        )
+        let isOffRoute = match.crossTrackMeters > dynamicOffRouteThreshold
 
         if isOffRoute {
             consecutiveOffRouteCount += 1
-            if consecutiveOffRouteCount >= Constants.offRouteRequiredConsecutiveFixes {
-                let canReroute: Bool
-                if let last = lastRerouteRequestDate {
-                    canReroute = timestamp.timeIntervalSince(last) >= Constants.rerouteCooldownSeconds
-                } else {
-                    canReroute = true
-                }
-                if canReroute {
-                    lastRerouteRequestDate = timestamp
-                    consecutiveOffRouteCount = 0
-                    events.append(.rerouteRequested(from: coordinate))
-                }
+            consecutiveWrongWayCount = 0
+
+            if !hasStarted {
+                hasStarted = true
+                let startSnap = buildSnapshot(at: coordinate, match: match, speedMps: speedMps, isOffRoute: true)
+                events.append(.started(startSnap))
             }
-            let snap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: true)
+
+            if consecutiveOffRouteCount >= Constants.offRouteRequiredConsecutiveFixes && canReroute(now: timestamp) {
+                lastRerouteRequestDate = timestamp
+                consecutiveOffRouteCount = 0
+                events.append(.rerouteRequested(from: coordinate))
+            }
+
+            let snap = buildSnapshot(at: coordinate, match: match, speedMps: speedMps, isOffRoute: true)
             return NavigationTickResult(snapshot: snap, events: events)
         } else {
             consecutiveOffRouteCount = 0
         }
 
-        // 6. Build live snapshot & trigger milestones
-        let snapshot = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
+        // 5. Wrong-way detection (riding >= 12.6 km/h opposite > 135 deg along route for 3 fixes -> auto-reroute!)
+        if match.isWrongWay {
+            consecutiveWrongWayCount += 1
+            if !hasStarted {
+                hasStarted = true
+                let startSnap = buildSnapshot(at: coordinate, match: match, speedMps: speedMps, isOffRoute: false)
+                events.append(.started(startSnap))
+            }
+            if consecutiveWrongWayCount >= Constants.wrongWayRequiredConsecutiveFixes && canReroute(now: timestamp) {
+                lastRerouteRequestDate = timestamp
+                consecutiveWrongWayCount = 0
+                events.append(.rerouteRequested(from: coordinate))
+            }
+            let snap = buildSnapshot(at: coordinate, match: match, speedMps: speedMps, isOffRoute: false)
+            return NavigationTickResult(snapshot: snap, events: events)
+        } else {
+            consecutiveWrongWayCount = 0
+        }
+
+        // 6. Commit monotonic Viterbi progress & step index BEFORE emitting start/turn events
+        let justStarted = !hasStarted
+        let previousStepIndex = currentStepIndex
+        let nextStepIdx = max(currentStepIndex, match.stepIndex)
+        let didAdvanceStep = nextStepIdx > previousStepIndex
+
+        currentStepIndex = nextStepIdx
+        lastMatchedProgressMeters = match.progressMeters
+        lastMatchResult = match
+        if didAdvanceStep {
+            lastStraightHeartbeatRemaining = nil
+        }
+
+        let snapshot = buildSnapshot(at: coordinate, match: match, speedMps: speedMps, isOffRoute: false)
+
+        if justStarted {
+            hasStarted = true
+            events.append(.started(snapshot))
+            let minSeg = settings.activeTrackingCountdown
+                ? Constants.activeCountdownMinSegmentMeters
+                : Constants.straightHeartbeatMinSegmentMeters
+            if snapshot.distanceToTurnMeters >= minSeg {
+                lastStraightHeartbeatRemaining = snapshot.distanceToTurnMeters
+            }
+        }
+
+        // 7. Trigger turn milestones, post-turn confirmation, and active movement countdown
         let stepIdx = currentStepIndex
         let distToTurn = snapshot.distanceToTurnMeters
         let isMoving = speedMps >= Constants.movingMinSpeedMps
@@ -280,7 +389,6 @@ public final class TurnByTurnEngine {
                         !firedMidCountdownForStep.contains(stepIdx) &&
                         distToTurn <= Constants.activeMidCountdownMeters &&
                         distToTurn > snapshot.imminentThresholdMeters + 25.0 {
-                // Active tracking mid-turn countdown (~120m) only while moving
                 firedMidCountdownForStep.insert(stepIdx)
                 events.append(.countdownUpdate(snapshot))
             }
@@ -288,7 +396,6 @@ public final class TurnByTurnEngine {
                     !justStarted &&
                     settings.postTurnConfirmEnabled &&
                     !firedPostTurnForStep.contains(stepIdx) {
-            // Instant post-turn confirmation right after entering the new road
             firedPostTurnForStep.insert(stepIdx)
             lastStraightHeartbeatRemaining = distToTurn
             events.append(.postTurnConfirmed(snapshot))
@@ -333,6 +440,20 @@ public final class TurnByTurnEngine {
 
     // MARK: - Internal Helpers
 
+    private static func firstRideableStepIndex(in route: NavigationRoute) -> Int {
+        for (i, step) in route.steps.enumerated() {
+            if step.distanceMeters >= 5.0 || i == route.steps.count - 1 {
+                return i
+            }
+        }
+        return 0
+    }
+
+    private func canReroute(now: Date) -> Bool {
+        guard let last = lastRerouteRequestDate else { return true }
+        return now.timeIntervalSince(last) >= Constants.rerouteCooldownSeconds
+    }
+
     private func evaluateIdleAutoStop(
         coordinate: Coordinate,
         speedMps: Double,
@@ -363,68 +484,9 @@ public final class TurnByTurnEngine {
         return nil
     }
 
-    private func advanceStepIfNeeded(for coordinate: Coordinate) {
-        // Phase A: Tight sequential step transitions (and instant skip of < 5m stub steps)
-        while currentStepIndex + 1 < route.steps.count {
-            let currentStep = route.steps[currentStepIndex]
-            let nextStep = route.steps[currentStepIndex + 1]
-
-            if currentStep.distanceMeters < 5.0 {
-                currentStepIndex += 1
-                lastStraightHeartbeatRemaining = nil
-                continue
-            }
-
-            let curProj = PolylineDecoder.project(coordinate, onto: currentStep.polyline)
-            let nextProj = PolylineDecoder.project(coordinate, onto: nextStep.polyline)
-
-            let clearlyCloserToNext = nextProj.distanceMeters <= 32.0 &&
-                (nextProj.distanceMeters + 8.0 < curProj.distanceMeters)
-            let clearedCornerOntoNext = curProj.remainingDistanceMeters <= 12.0 &&
-                nextProj.distanceMeters <= 35.0 &&
-                nextProj.distanceMeters <= curProj.distanceMeters + 5.0
-
-            if clearlyCloserToNext || clearedCornerOntoNext {
-                currentStepIndex += 1
-                lastStraightHeartbeatRemaining = nil
-            } else {
-                break
-            }
-        }
-
-        // Phase B: Global forward catch-up across remaining steps.
-        // Prevents ever freezing on a passed micro-step (e.g. "10m Quẹo trái") when the rider is already
-        // riding along a later segment (e.g. step[i+2] approaching "Quẹo phải") after GPS lag or cutting an alley!
-        guard currentStepIndex + 1 < route.steps.count else { return }
-        let curStep = route.steps[currentStepIndex]
-        let curProj = PolylineDecoder.project(coordinate, onto: curStep.polyline)
-
-        guard curProj.distanceMeters > 28.0 || curProj.remainingDistanceMeters <= 12.0 else {
-            return
-        }
-
-        var bestDistance = Double.greatestFiniteMagnitude
-        var candidateDistances: [(index: Int, distance: Double)] = []
-
-        for j in (currentStepIndex + 1)..<route.steps.count {
-            let proj = PolylineDecoder.project(coordinate, onto: route.steps[j].polyline)
-            if proj.distanceMeters <= 38.0 && proj.distanceMeters + 10.0 < curProj.distanceMeters {
-                candidateDistances.append((j, proj.distanceMeters))
-                if proj.distanceMeters < bestDistance {
-                    bestDistance = proj.distanceMeters
-                }
-            }
-        }
-
-        // Pick the earliest future step within 8m of the closest match (protects loop/out-and-back routes)
-        if let matched = candidateDistances.first(where: { $0.distance <= bestDistance + 8.0 }) {
-            currentStepIndex = matched.index
-            lastStraightHeartbeatRemaining = nil
-        }
-    }
-
     private func buildSnapshot(
         at coordinate: Coordinate,
+        match: RouteMatchResult?,
         speedMps: Double,
         isOffRoute: Bool
     ) -> NavigationSnapshot {
@@ -446,23 +508,46 @@ public final class TurnByTurnEngine {
                 lookAheadTurn: nil,
                 isOffRoute: isOffRoute,
                 prepareThresholdMeters: th.prepare,
-                imminentThresholdMeters: th.imminent
+                imminentThresholdMeters: th.imminent,
+                snappedCoordinate: coordinate,
+                matchedRoadBearing: nil
             )
         }
 
         let idx = min(currentStepIndex, route.steps.count - 1)
         let currentStep = route.steps[idx]
-        let curProj = PolylineDecoder.project(coordinate, onto: currentStep.polyline)
-        let distToTurn = max(0.0, curProj.remainingDistanceMeters)
 
-        // Remaining route distance & estimated remaining duration
-        var remainingRoute = distToTurn
-        var remainingDuration = currentStep.distanceMeters > 0
-            ? currentStep.durationSeconds * min(1.0, distToTurn / currentStep.distanceMeters)
-            : 0.0
+        let distToTurn: Double
+        let remainingRoute: Double
+        let snapped: Coordinate
+        let roadBearing: Double?
+
+        if let m = match, m.stepIndex == idx {
+            distToTurn = max(0.0, m.distanceToStepEndMeters)
+            remainingRoute = max(distToTurn, m.remainingRouteMeters)
+            let shouldSnap = !isOffRoute && m.crossTrackMeters <= Constants.roadSnapMaxDistanceMeters
+            snapped = shouldSnap ? m.snappedCoordinate : coordinate
+            roadBearing = shouldSnap ? m.roadBearing : nil
+        } else {
+            let curProj = PolylineDecoder.project(coordinate, onto: currentStep.polyline)
+            distToTurn = max(0.0, curProj.remainingDistanceMeters)
+            var rem = distToTurn
+            if idx + 1 < route.steps.count {
+                for j in (idx + 1)..<route.steps.count {
+                    rem += route.steps[j].distanceMeters
+                }
+            }
+            remainingRoute = rem
+            snapped = coordinate
+            roadBearing = nil
+        }
+
+        var remainingDuration = currentStep.durationSeconds * geometryIndex.stepDurationFractionRemaining(
+            stepIndex: idx,
+            distanceToStepEnd: distToTurn
+        )
         if idx + 1 < route.steps.count {
             for j in (idx + 1)..<route.steps.count {
-                remainingRoute += route.steps[j].distanceMeters
                 remainingDuration += route.steps[j].durationSeconds
             }
         }
@@ -478,7 +563,6 @@ public final class TurnByTurnEngine {
             toRoadName = nextStep.roadName ?? (idx + 1 == route.steps.count - 1 ? route.destinationName : nil)
             nextSegmentLength = nextStep.distanceMeters
 
-            // Check double-turn look-ahead (< 150m after this turn)
             if nextStep.distanceMeters < Constants.doubleTurnLookAheadMeters,
                idx + 2 < route.steps.count {
                 let afterNext = route.steps[idx + 2]
@@ -509,7 +593,9 @@ public final class TurnByTurnEngine {
             lookAheadTurn: lookAhead,
             isOffRoute: isOffRoute,
             prepareThresholdMeters: th.prepare,
-            imminentThresholdMeters: th.imminent
+            imminentThresholdMeters: th.imminent,
+            snappedCoordinate: snapped,
+            matchedRoadBearing: roadBearing
         )
     }
 }

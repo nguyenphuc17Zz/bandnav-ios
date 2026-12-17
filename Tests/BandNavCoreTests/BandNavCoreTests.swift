@@ -552,4 +552,92 @@ final class BandNavCoreTests: XCTestCase {
         XCTAssertEqual(tick.snapshot.upcomingManeuver, .right)
         XCTAssertEqual(tick.snapshot.toRoadName, "Lê Đức Thọ")
     }
+
+    func testViterbiHeadingCornerFlipRoadSnappingLoopProtectionAndWrongWayReroute() {
+        let route = makeTestRoute() // p0->p1 North (0 deg), p1->p2 East (90 deg), p2->p3 North (0 deg)
+        let engine = TurnByTurnEngine(route: route, settings: NavSettings())
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1. Road Snapping: GPS drifts 9m East off Northbound step 0 centerline (106.7000)
+        let drifted = Coordinate(latitude: 10.7720, longitude: 106.70008)
+        let snapTick = engine.processLocation(drifted, speedMetersPerSecond: 10, courseDegrees: 0, timestamp: t0)
+        XCTAssertEqual(snapTick.snapshot.currentStepIndex, 0)
+        XCTAssertNotNil(snapTick.snapshot.snappedCoordinate)
+        XCTAssertEqual(snapTick.snapshot.snappedCoordinate?.longitude ?? 0, 106.7000, accuracy: 0.00001)
+        XCTAssertEqual(snapTick.snapshot.matchedRoadBearing ?? -1, 0.0, accuracy: 2.0)
+
+        // 2. Heading-Aware Corner Flip right at p1 (10.7750, 106.7000):
+        //    - Still heading North (course = 0) 3m before corner -> stays on step 0 (upcoming RIGHT)
+        let beforeCorner = engine.processLocation(
+            Coordinate(latitude: 10.77497, longitude: 106.7000),
+            speedMetersPerSecond: 8,
+            courseDegrees: 0,
+            timestamp: t0.addingTimeInterval(35)
+        )
+        XCTAssertEqual(beforeCorner.snapshot.currentStepIndex, 0)
+        XCTAssertEqual(beforeCorner.snapshot.upcomingManeuver, .right)
+
+        //    - Handlebars turn East (course = 90) right at corner -> flips INSTANTLY to step 1 (upcoming LEFT)!
+        let turnedCorner = engine.processLocation(
+            Coordinate(latitude: 10.77500, longitude: 106.70001),
+            speedMetersPerSecond: 8,
+            courseDegrees: 90,
+            timestamp: t0.addingTimeInterval(37)
+        )
+        XCTAssertEqual(turnedCorner.snapshot.currentStepIndex, 1)
+        XCTAssertEqual(turnedCorner.snapshot.upcomingManeuver, .left)
+
+        // 3. Loop / Parallel Opposite-Direction Protection:
+        //    Outbound North (lon 106.7000) and Return South (lon 106.70011, only ~12m parallel!)
+        let a0 = Coordinate(latitude: 10.7700, longitude: 106.70000)
+        let a1 = Coordinate(latitude: 10.7750, longitude: 106.70000)
+        let a2 = Coordinate(latitude: 10.7750, longitude: 106.70011)
+        let a3 = Coordinate(latitude: 10.7700, longitude: 106.70011)
+        let loopRoute = NavigationRoute(
+            name: "Loop", summary: "", engineUsed: .appleMapKit,
+            destinationName: "Đích", destinationCoordinate: a3,
+            distanceMeters: 1120, durationSeconds: 120,
+            steps: [
+                RouteStep(index: 0, instruction: "Đi Bắc", roadName: "Đường A", maneuver: .depart, distanceMeters: a0.distance(to: a1), durationSeconds: 55, startCoordinate: a0, endCoordinate: a1, polyline: [a0, a1]),
+                RouteStep(index: 1, instruction: "Quay đầu", roadName: "Đường A", maneuver: .uTurnRight, distanceMeters: a1.distance(to: a2), durationSeconds: 5, startCoordinate: a1, endCoordinate: a2, polyline: [a1, a2]),
+                RouteStep(index: 2, instruction: "Đi Nam", roadName: "Đường A", maneuver: .right, distanceMeters: a2.distance(to: a3), durationSeconds: 60, startCoordinate: a2, endCoordinate: a3, polyline: [a2, a3])
+            ],
+            polyline: [a0, a1, a2, a3]
+        )
+        let loopEngine = TurnByTurnEngine(route: loopRoute, settings: NavSettings())
+        // Riding North even slightly closer to the parallel return lane -> heading penalty keeps us locked on outbound step 0!
+        let loopTick = loopEngine.processLocation(
+            Coordinate(latitude: 10.7720, longitude: 106.70006),
+            speedMetersPerSecond: 10,
+            courseDegrees: 0,
+            timestamp: t0
+        )
+        XCTAssertEqual(loopTick.snapshot.currentStepIndex, 0)
+
+        // 4. Wrong-Way Reroute Detection: riding South (course = 180) on Northbound step 0 for 3 fixes triggers reroute!
+        let wrongEngine = TurnByTurnEngine(route: route, settings: NavSettings())
+        _ = wrongEngine.processLocation(Coordinate(latitude: 10.7720, longitude: 106.7000), speedMetersPerSecond: 8, courseDegrees: 0, timestamp: t0)
+        let w1 = wrongEngine.processLocation(Coordinate(latitude: 10.7719, longitude: 106.7000), speedMetersPerSecond: 8, courseDegrees: 180, timestamp: t0.addingTimeInterval(2))
+        let w2 = wrongEngine.processLocation(Coordinate(latitude: 10.7717, longitude: 106.7000), speedMetersPerSecond: 8, courseDegrees: 180, timestamp: t0.addingTimeInterval(4))
+        let w3 = wrongEngine.processLocation(Coordinate(latitude: 10.7715, longitude: 106.7000), speedMetersPerSecond: 8, courseDegrees: 180, timestamp: t0.addingTimeInterval(6))
+        XCTAssertFalse(w1.events.contains { if case .rerouteRequested = $0 { return true }; return false })
+        XCTAssertFalse(w2.events.contains { if case .rerouteRequested = $0 { return true }; return false })
+        XCTAssertTrue(w3.events.contains { if case .rerouteRequested = $0 { return true }; return false })
+
+        // 5. Micro-Step Merger collapses a 10m slight-left kink right before a real Right turn
+        let k0 = Coordinate(latitude: 10.8550, longitude: 106.6580)
+        let k1 = Coordinate(latitude: 10.8560, longitude: 106.6580)
+        let k2 = Coordinate(latitude: 10.85608, longitude: 106.65797) // ~10m slight left kink
+        let k3 = Coordinate(latitude: 10.85608, longitude: 106.6600)  // ~220m right turn onto Lê Đức Thọ
+        let rawSteps = [
+            RouteStep(index: 0, instruction: "Đi Hẻm 1264", roadName: "Hẻm 1264", maneuver: .depart, distanceMeters: 111, durationSeconds: 15, startCoordinate: k0, endCoordinate: k1, polyline: [k0, k1]),
+            RouteStep(index: 1, instruction: "Chếch sang trái", roadName: nil, maneuver: .slightLeft, distanceMeters: 10, durationSeconds: 3, startCoordinate: k1, endCoordinate: k2, polyline: [k1, k2]),
+            RouteStep(index: 2, instruction: "Rẽ phải vào Lê Đức Thọ", roadName: "Lê Đức Thọ", maneuver: .right, distanceMeters: 220, durationSeconds: 25, startCoordinate: k2, endCoordinate: k3, polyline: [k2, k3])
+        ]
+        let merged = RouteStepMerger.mergeInsignificantSteps(rawSteps)
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged[0].distanceMeters, 121, accuracy: 0.1)
+        XCTAssertEqual(merged[1].maneuver, .right)
+        XCTAssertEqual(merged[1].roadName, "Lê Đức Thọ")
+    }
 }

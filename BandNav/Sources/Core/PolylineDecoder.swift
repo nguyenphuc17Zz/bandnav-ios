@@ -159,3 +159,264 @@ public enum PolylineDecoder {
         return (last, prev.bearing(to: last))
     }
 }
+
+// MARK: - Continuous 1D Viterbi Map-Matching Route Index (Google Maps / Mapbox Style)
+
+public struct IndexedRouteSegment: Equatable, Sendable {
+    public let stepIndex: Int
+    public let start: Coordinate
+    public let end: Coordinate
+    public let lengthMeters: Double
+    public let bearing: Double
+    public let startOffsetMeters: Double
+    public let endOffsetMeters: Double
+}
+
+public struct RouteMatchResult: Equatable, Sendable {
+    public let stepIndex: Int
+    public let progressMeters: Double
+    public let remainingRouteMeters: Double
+    public let distanceToStepEndMeters: Double
+    public let crossTrackMeters: Double
+    public let snappedCoordinate: Coordinate
+    public let roadBearing: Double
+    public let headingDeltaDegrees: Double?
+    public let isWrongWay: Bool
+}
+
+/// Precomputed 1D distance-indexed geometry across all `NavigationRoute.steps`.
+/// Enables bounded forward Viterbi map-matching (spatial + heading + physical continuity cost),
+/// exact road snapping, instant heading-aware corner flipping, and wrong-way detection.
+public struct RouteGeometryIndex: Sendable {
+    public let segments: [IndexedRouteSegment]
+    public let stepStartOffsets: [Double]
+    public let stepEndOffsets: [Double]
+    public let totalLengthMeters: Double
+    public let fallbackDestination: Coordinate
+
+    public init(route: NavigationRoute) {
+        var builtSegments: [IndexedRouteSegment] = []
+        var starts: [Double] = []
+        var ends: [Double] = []
+        var runningOffset = 0.0
+
+        for (stepIdx, step) in route.steps.enumerated() {
+            starts.append(runningOffset)
+            let pts = step.polyline
+            if pts.count >= 2 {
+                for i in 0..<(pts.count - 1) {
+                    let a = pts[i]
+                    let b = pts[i + 1]
+                    let len = a.distance(to: b)
+                    if len >= 0.25 {
+                        builtSegments.append(IndexedRouteSegment(
+                            stepIndex: stepIdx,
+                            start: a,
+                            end: b,
+                            lengthMeters: len,
+                            bearing: a.bearing(to: b),
+                            startOffsetMeters: runningOffset,
+                            endOffsetMeters: runningOffset + len
+                        ))
+                        runningOffset += len
+                    }
+                }
+            }
+            ends.append(runningOffset)
+        }
+
+        self.segments = builtSegments
+        self.stepStartOffsets = starts
+        self.stepEndOffsets = ends
+        self.totalLengthMeters = runningOffset
+        self.fallbackDestination = route.destinationCoordinate
+    }
+
+    public func stepDurationFractionRemaining(stepIndex: Int, distanceToStepEnd: Double) -> Double {
+        guard stepIndex >= 0, stepIndex < stepStartOffsets.count else { return 0 }
+        let len = stepEndOffsets[stepIndex] - stepStartOffsets[stepIndex]
+        guard len > 0.1 else { return 0 }
+        return max(0.0, min(1.0, distanceToStepEnd / len))
+    }
+
+    /// Online Viterbi map-matching scoring candidate segments by:
+    ///   cost = crossTrackDistance + headingMismatchPenalty(course, bearing) + physicalTransitionPenalty
+    public func match(
+        coordinate: Coordinate,
+        courseDegrees: Double,
+        speedMps: Double,
+        lastProgressMeters: Double?,
+        lastStepIndex: Int,
+        elapsedSeconds: TimeInterval
+    ) -> RouteMatchResult {
+        guard !segments.isEmpty else {
+            let d = coordinate.distance(to: fallbackDestination)
+            return RouteMatchResult(
+                stepIndex: 0,
+                progressMeters: 0,
+                remainingRouteMeters: d,
+                distanceToStepEndMeters: d,
+                crossTrackMeters: d,
+                snappedCoordinate: coordinate,
+                roadBearing: coordinate.bearing(to: fallbackDestination),
+                headingDeltaDegrees: nil,
+                isWrongWay: false
+            )
+        }
+
+        let hasReliableCourse = courseDegrees >= 0.0 && courseDegrees <= 360.0 && speedMps >= 2.2
+        let clampedDt = max(0.5, min(15.0, elapsedSeconds))
+
+        // Pass 1: Bounded forward window (prevents jumping across loops while smoothly crossing short turns)
+        let windowMin: Double
+        let windowMax: Double
+        if let lastS = lastProgressMeters {
+            windowMin = max(0.0, lastS - 25.0)
+            let maxForward = max(180.0, speedMps * clampedDt * 3.5 + 80.0)
+            windowMax = min(totalLengthMeters, lastS + maxForward)
+        } else {
+            // Startup fix: scan entire route so rider already down the street locks on immediately!
+            windowMin = 0.0
+            windowMax = totalLengthMeters
+        }
+
+        var best = evaluateWindow(
+            coordinate: coordinate,
+            courseDegrees: courseDegrees,
+            hasReliableCourse: hasReliableCourse,
+            speedMps: speedMps,
+            lastProgressMeters: lastProgressMeters,
+            minStepIndex: lastStepIndex,
+            minOffset: windowMin,
+            maxOffset: windowMax,
+            elapsedSeconds: clampedDt
+        )
+
+        // Pass 2: Full forward recovery if rider emerged from a long tunnel or jumped past the bounded window
+        if let currentBest = best, currentBest.crossTrack > 55.0, let lastS = lastProgressMeters {
+            if let recovery = evaluateWindow(
+                coordinate: coordinate,
+                courseDegrees: courseDegrees,
+                hasReliableCourse: hasReliableCourse,
+                speedMps: speedMps,
+                lastProgressMeters: lastS,
+                minStepIndex: lastStepIndex,
+                minOffset: max(0.0, lastS - 10.0),
+                maxOffset: totalLengthMeters,
+                elapsedSeconds: clampedDt
+            ), recovery.crossTrack <= 45.0 && recovery.crossTrack + 15.0 < currentBest.crossTrack {
+                best = recovery
+            }
+        }
+
+        // Fallback if window was unexpectedly empty (e.g., at very end of route)
+        let chosen = best ?? evaluateWindow(
+            coordinate: coordinate,
+            courseDegrees: courseDegrees,
+            hasReliableCourse: hasReliableCourse,
+            speedMps: speedMps,
+            lastProgressMeters: lastProgressMeters,
+            minStepIndex: lastStepIndex,
+            minOffset: 0.0,
+            maxOffset: totalLengthMeters,
+            elapsedSeconds: clampedDt
+        )!
+
+        let matchedStep = chosen.segment.stepIndex
+        let progress = chosen.progress
+        let distToStepEnd = matchedStep < stepEndOffsets.count
+            ? max(0.0, stepEndOffsets[matchedStep] - progress)
+            : 0.0
+        let remainingRoute = max(0.0, totalLengthMeters - progress)
+
+        let rawHeadingDelta: Double? = (courseDegrees >= 0.0 && courseDegrees <= 360.0)
+            ? Coordinate.angleDifference(courseDegrees, chosen.segment.bearing)
+            : nil
+        let isWrongWay = speedMps >= 3.5 &&
+            chosen.crossTrack <= 35.0 &&
+            (rawHeadingDelta ?? 0.0) >= 135.0
+
+        return RouteMatchResult(
+            stepIndex: matchedStep,
+            progressMeters: progress,
+            remainingRouteMeters: remainingRoute,
+            distanceToStepEndMeters: distToStepEnd,
+            crossTrackMeters: chosen.crossTrack,
+            snappedCoordinate: chosen.snapped,
+            roadBearing: chosen.segment.bearing,
+            headingDeltaDegrees: rawHeadingDelta,
+            isWrongWay: isWrongWay
+        )
+    }
+
+    private struct CandidateScore {
+        let segment: IndexedRouteSegment
+        let progress: Double
+        let crossTrack: Double
+        let snapped: Coordinate
+        let totalCost: Double
+    }
+
+    private func evaluateWindow(
+        coordinate: Coordinate,
+        courseDegrees: Double,
+        hasReliableCourse: Bool,
+        speedMps: Double,
+        lastProgressMeters: Double?,
+        minStepIndex: Int,
+        minOffset: Double,
+        maxOffset: Double,
+        elapsedSeconds: TimeInterval
+    ) -> CandidateScore? {
+        var best: CandidateScore?
+
+        for seg in segments {
+            if seg.stepIndex < minStepIndex { continue }
+            if seg.endOffsetMeters < minOffset || seg.startOffsetMeters > maxOffset { continue }
+
+            let proj = coordinate.projectOntoSegment(a: seg.start, b: seg.end)
+            let s = seg.startOffsetMeters + proj.fraction * seg.lengthMeters
+
+            let spatialCost = proj.distanceMeters
+
+            var headingCost = 0.0
+            if hasReliableCourse {
+                let delta = Coordinate.angleDifference(courseDegrees, seg.bearing)
+                if delta > 25.0 {
+                    headingCost = ((delta - 25.0) / 155.0) * 42.0
+                }
+            }
+
+            var transitionCost = 0.0
+            if let lastS = lastProgressMeters {
+                let ds = s - lastS
+                let expectedDs = max(0.0, speedMps * min(elapsedSeconds, 10.0))
+                if ds < -4.0 {
+                    transitionCost = abs(ds) * 0.65
+                } else if ds > expectedDs + 45.0 {
+                    transitionCost = (ds - (expectedDs + 45.0)) * 0.15
+                }
+            }
+
+            let totalCost = spatialCost + headingCost + transitionCost
+            let candidate = CandidateScore(
+                segment: seg,
+                progress: s,
+                crossTrack: proj.distanceMeters,
+                snapped: proj.projectedCoordinate,
+                totalCost: totalCost
+            )
+
+            if let current = best {
+                // On a near-tie (< 0.5m) without heading dominance, prefer the earlier step so we never jump early
+                if candidate.totalCost + 0.5 < current.totalCost {
+                    best = candidate
+                }
+            } else {
+                best = candidate
+            }
+        }
+
+        return best
+    }
+}

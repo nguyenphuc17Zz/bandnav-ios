@@ -174,8 +174,9 @@ final class RoutingService {
             }
         }
 
+        let cleanedSteps = RouteStepMerger.mergeInsignificantSteps(steps)
         let fullPolyline = extractCoordinates(from: mkRoute.polyline)
-        let summaryRoads = steps.compactMap(\.roadName)
+        let summaryRoads = cleanedSteps.compactMap(\.roadName)
         let uniqueSummary = Array(NSOrderedSet(array: summaryRoads).compactMap { $0 as? String }.prefix(3)).joined(separator: " → ")
         let label = routeIndex == 0 ? "Nhanh nhất" : "Tuyến thay thế \(routeIndex + 1)"
 
@@ -188,7 +189,7 @@ final class RoutingService {
             destinationCoordinate: destination.coordinate,
             distanceMeters: mkRoute.distance,
             durationSeconds: mkRoute.expectedTravelTime,
-            steps: steps,
+            steps: cleanedSteps,
             polyline: fullPolyline,
             avoidedHighways: settings.avoidHighways,
             avoidedTolls: settings.avoidTolls,

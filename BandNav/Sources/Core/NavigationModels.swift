@@ -51,8 +51,19 @@ public struct Coordinate: Codable, Equatable, Hashable, Sendable {
         return delta
     }
 
+    /// Unsigned smallest angular difference in degrees [0, 180].
+    public static func angleDifference(_ a: Double, _ b: Double) -> Double {
+        abs(turnDelta(from: a, to: b))
+    }
+
     /// Shortest distance (meters) from `self` to line segment [a, b], plus fractional projection t in [0, 1].
     public func distanceToSegment(a: Coordinate, b: Coordinate) -> (distance: Double, fraction: Double) {
+        let proj = projectOntoSegment(a: a, b: b)
+        return (proj.distanceMeters, proj.fraction)
+    }
+
+    /// Exact projection of `self` onto segment [a, b] including road-snapped coordinate and segment bearing.
+    public func projectOntoSegment(a: Coordinate, b: Coordinate) -> SegmentProjection {
         let refLatRad = ((a.latitude + b.latitude) * 0.5) * .pi / 180.0
         let metersPerDegLat = 111_132.92
         let metersPerDegLon = max(1.0, 111_319.49 * cos(refLatRad))
@@ -66,13 +77,41 @@ public struct Coordinate: Codable, Equatable, Hashable, Sendable {
 
         let abLenSq = bx * bx + by * by
         if abLenSq < 1e-6 {
-            return (hypot(px - ax, py - ay), 0.0)
+            return SegmentProjection(
+                distanceMeters: hypot(px - ax, py - ay),
+                fraction: 0.0,
+                projectedCoordinate: a,
+                segmentBearing: 0.0
+            )
         }
         let rawT = ((px - ax) * bx + (py - ay) * by) / abLenSq
         let t = max(0.0, min(1.0, rawT))
         let projX = ax + t * bx
         let projY = ay + t * by
-        return (hypot(px - projX, py - projY), t)
+        let snapped = Coordinate(
+            latitude: a.latitude + t * (b.latitude - a.latitude),
+            longitude: a.longitude + t * (b.longitude - a.longitude)
+        )
+        return SegmentProjection(
+            distanceMeters: hypot(px - projX, py - projY),
+            fraction: t,
+            projectedCoordinate: snapped,
+            segmentBearing: a.bearing(to: b)
+        )
+    }
+}
+
+public struct SegmentProjection: Equatable, Sendable {
+    public let distanceMeters: Double
+    public let fraction: Double
+    public let projectedCoordinate: Coordinate
+    public let segmentBearing: Double
+
+    public init(distanceMeters: Double, fraction: Double, projectedCoordinate: Coordinate, segmentBearing: Double) {
+        self.distanceMeters = distanceMeters
+        self.fraction = fraction
+        self.projectedCoordinate = projectedCoordinate
+        self.segmentBearing = segmentBearing
     }
 }
 
@@ -417,6 +456,77 @@ public struct NavigationRoute: Codable, Equatable, Identifiable, Sendable {
             result.append(step)
         }
         return result
+    }
+}
+
+/// Google Maps-style micro-step cleaner: collapses meaningless <18m straight/slight/merge connector kinks
+/// and <12m unnamed intersection kinks so riders aren't nagged by "10m chếch trái" right before a real turn.
+public enum RouteStepMerger {
+    public static func mergeInsignificantSteps(_ steps: [RouteStep]) -> [RouteStep] {
+        guard steps.count >= 2 else { return steps }
+
+        var merged: [RouteStep] = []
+        merged.reserveCapacity(steps.count)
+
+        for (i, step) in steps.enumerated() {
+            guard !merged.isEmpty else {
+                merged.append(step)
+                continue
+            }
+
+            let isLast = (i == steps.count - 1)
+            let isMinorConnector: Bool = {
+                switch step.maneuver {
+                case .straight, .slightLeft, .slightRight, .merge:
+                    return step.distanceMeters < 18.0
+                default:
+                    return false
+                }
+            }()
+            let isUnnamedIntersectionKink = !isLast &&
+                step.distanceMeters < 12.0 &&
+                (step.roadName == nil || step.roadName?.isEmpty == true)
+
+            if isMinorConnector || isUnnamedIntersectionKink {
+                let prev = merged.removeLast()
+                var combinedPolyline = prev.polyline
+                for pt in step.polyline {
+                    if let lastPt = combinedPolyline.last, lastPt.distance(to: pt) < 0.5 {
+                        continue
+                    }
+                    combinedPolyline.append(pt)
+                }
+                let updated = RouteStep(
+                    id: prev.id,
+                    index: prev.index,
+                    instruction: prev.instruction,
+                    roadName: prev.roadName ?? step.roadName,
+                    maneuver: prev.maneuver,
+                    distanceMeters: prev.distanceMeters + step.distanceMeters,
+                    durationSeconds: prev.durationSeconds + step.durationSeconds,
+                    startCoordinate: prev.startCoordinate,
+                    endCoordinate: step.endCoordinate,
+                    polyline: combinedPolyline
+                )
+                merged.append(updated)
+            } else {
+                let reindexed = RouteStep(
+                    id: step.id,
+                    index: merged.count,
+                    instruction: step.instruction,
+                    roadName: step.roadName,
+                    maneuver: step.maneuver,
+                    distanceMeters: step.distanceMeters,
+                    durationSeconds: step.durationSeconds,
+                    startCoordinate: step.startCoordinate,
+                    endCoordinate: step.endCoordinate,
+                    polyline: step.polyline
+                )
+                merged.append(reindexed)
+            }
+        }
+
+        return merged
     }
 }
 
