@@ -9,40 +9,65 @@ public enum ParsedMapTarget: Equatable, Sendable {
 
 public enum GoogleMapsLinkParser {
 
-    /// Extract the first HTTP/HTTPS URL embedded inside arbitrary shared text (e.g., from Google Maps or Zalo).
+    /// Removes invisible zero-width characters & smart quotes often injected by Zalo/Messenger/Facebook.
+    public static func sanitizePastedText(_ raw: String) -> String {
+        let invisibleScalars: Set<UnicodeScalar> = [
+            "\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}", "\u{200E}", "\u{200F}", "\u{2060}"
+        ]
+        let filtered = String(raw.unicodeScalars.filter { !invisibleScalars.contains($0) })
+        return filtered.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// True if URL belongs to a known map provider (Google Maps / Apple Maps).
+    public static func isMapProviderURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host.contains("maps.app.goo.gl") ||
+            host.contains("maps.google.") ||
+            host.contains("maps.apple.com") ||
+            host == "g.co" ||
+            (host.contains("goo.gl") && url.path.lowercased().hasPrefix("/maps")) ||
+            ((host.contains("google.com") || host.contains("google.com.vn")) && url.path.lowercased().contains("/maps"))
+    }
+
+    /// Extract the best HTTP/HTTPS URL embedded inside arbitrary shared/pasted text (prioritizing map URLs in noisy Zalo/Messenger chats).
     public static func extractFirstURL(from input: String) -> URL? {
+        let cleaned = sanitizePastedText(input)
         let pattern = #"https?://[^\s<>"]+"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return nil
         }
-        let range = NSRange(input.startIndex..., in: input)
-        guard let match = regex.firstMatch(in: input, options: [], range: range),
-              let matchRange = Range(match.range, in: input) else {
-            return nil
+        let range = NSRange(cleaned.startIndex..., in: cleaned)
+        let matches = regex.matches(in: cleaned, options: [], range: range)
+        var firstAnyURL: URL?
+        for match in matches {
+            guard let matchRange = Range(match.range, in: cleaned) else { continue }
+            let raw = String(cleaned[matchRange]).trimmingCharacters(in: CharacterSet(charactersIn: ".,);]\"'"))
+            guard let url = URL(string: raw) else { continue }
+            if isMapProviderURL(url) {
+                return url
+            }
+            if firstAnyURL == nil {
+                firstAnyURL = url
+            }
         }
-        let raw = String(input[matchRange]).trimmingCharacters(in: CharacterSet(charactersIn: ".,);]"))
-        return URL(string: raw)
+        return firstAnyURL
     }
 
-    /// True if text looks like a Google Maps link or raw `lat, lng` coordinates (useful for Clipboard pill detection).
+    /// True if text looks like a Google/Apple Maps link or raw/inline `lat, lng` coordinates.
     public static func looksLikeMapLinkOrCoords(_ input: String) -> Bool {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count < 1200 else { return false }
+        let trimmed = sanitizePastedText(input)
+        guard !trimmed.isEmpty, trimmed.count < 1600 else { return false }
         if parseRawCoordinates(trimmed) != nil { return true }
-        if let url = extractFirstURL(from: trimmed), let host = url.host?.lowercased() {
-            return host.contains("maps.app.goo.gl") ||
-                host.contains("goo.gl") ||
-                host.contains("google.com") ||
-                host.contains("google.com.vn") ||
-                host.contains("maps.apple.com") ||
-                host == "g.co"
+        if extractHighPrecisionInlineCoordinate(from: trimmed) != nil { return true }
+        if let url = extractFirstURL(from: trimmed) {
+            return isMapProviderURL(url)
         }
         return false
     }
 
     /// Parse raw shared text or a resolved URL into coordinates, redirect request, or search query.
     public static func parse(input: String, afterRedirect: Bool = false) -> ParsedMapTarget {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizePastedText(input)
         guard !trimmed.isEmpty else { return .searchQuery("") }
 
         // 1. Direct "lat, lng" input
@@ -52,7 +77,7 @@ public enum GoogleMapsLinkParser {
 
         let fallbackLabel = extractFallbackLabel(from: trimmed)
 
-        // 2. Embedded URL
+        // 2. Embedded URL (prioritizes Google/Apple Maps links even inside noisy Zalo chat copies)
         if let url = extractFirstURL(from: trimmed) {
             if !afterRedirect && isShortRedirectURL(url) {
                 return .needsRedirect(url, fallbackLabel: fallbackLabel)
@@ -75,7 +100,12 @@ public enum GoogleMapsLinkParser {
             return .searchQuery(trimmed)
         }
 
-        // 3. Plain search query (place name or address)
+        // 3. Inline high-precision coordinates inside copied chat text (e.g. "Quán ở 10.8558, 106.6582")
+        if let inlineCoord = extractHighPrecisionInlineCoordinate(from: trimmed) {
+            return .coordinate(inlineCoord, label: fallbackLabel)
+        }
+
+        // 4. Plain search query (place name or address)
         return .searchQuery(trimmed)
     }
 
@@ -403,11 +433,38 @@ public enum GoogleMapsLinkParser {
         return trimmed
     }
 
+    private static func extractHighPrecisionInlineCoordinate(from text: String) -> Coordinate? {
+        // Requires at least 3 decimal digits on both lat & lon so normal street numbers/prices aren't misread as GPS!
+        let pattern = #"(?<![\d.])(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})(?![\d.])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges == 3,
+              let r1 = Range(match.range(at: 1), in: text),
+              let r2 = Range(match.range(at: 2), in: text),
+              let lat = Double(text[r1]),
+              let lon = Double(text[r2]) else {
+            return nil
+        }
+        let c = Coordinate(latitude: lat, longitude: lon)
+        return c.isValid ? c : nil
+    }
+
     private static func extractFallbackLabel(from text: String) -> String? {
-        let lines = text
+        let strippedURLs: String
+        if let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>"]+"#, options: [.caseInsensitive]) {
+            strippedURLs = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: ""
+            )
+        } else {
+            strippedURLs = text
+        }
+
+        let lines = strippedURLs
             .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.lowercased().hasPrefix("http://") && !$0.lowercased().hasPrefix("https://") }
+            .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":-•–—"))) }
+            .filter { !$0.isEmpty && parseRawCoordinates($0) == nil }
         return lines.first
     }
 }

@@ -5,11 +5,56 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var showTelemetrySheet: Bool = false
+
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
+        let diag = viewModel.notifier.diagnostics
+        let gpsAlways = viewModel.locationService.hasAlwaysPermission
 
         NavigationStack {
             Form {
+                // 0. Pre-Flight ANCS & GPS Diagnostics
+                Section {
+                    diagnosticRow(
+                        title: "GPS chạy nền (Luôn luôn)",
+                        ok: gpsAlways,
+                        hint: gpsAlways ? "Sẵn sàng" : "Thiếu quyền",
+                        palette: p
+                    )
+                    diagnosticRow(
+                        title: "Thông báo & Màn hình khóa",
+                        ok: diag.isAuthorized && diag.lockScreenEnabled && diag.soundEnabled,
+                        hint: (diag.isAuthorized && diag.lockScreenEnabled && diag.soundEnabled) ? "ANCS Bật" : "Kiểm tra lại",
+                        palette: p
+                    )
+                    diagnosticRow(
+                        title: "Hiển thị bản xem trước = Luôn luôn",
+                        ok: diag.showPreviewsAlways,
+                        hint: diag.showPreviewsAlways ? "Hiện đủ chữ" : "Bị ẩn khi khóa!",
+                        palette: p
+                    )
+                    diagnosticRow(
+                        title: "Tai nghe Bluetooth (giọng nói)",
+                        ok: viewModel.voiceCoach.isHeadphoneConnected,
+                        hint: viewModel.voiceCoach.isHeadphoneConnected ? "Đã kết nối" : "Chưa nối",
+                        palette: p
+                    )
+
+                    if !gpsAlways || !diag.allReadyForBandANCS {
+                        Button {
+                            D3Haptics.light()
+                            viewModel.openAppSettings()
+                        } label: {
+                            Label("Mở Cài đặt iPhone để bật ngay", systemImage: "gearshape.arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(p.amber)
+                        }
+                    }
+                } header: {
+                    Text("Chẩn đoán nhanh ANCS & GPS")
+                }
+
                 // 1. Routing Engine & Google Routes API Key
                 Section {
                     Picker("Nguồn tính đường", selection: $viewModel.settings.routingEngine) {
@@ -100,8 +145,16 @@ struct SettingsView: View {
                     Text("Rung & Hiển thị trên Band 11 Pro")
                 }
 
-                // 4. Quick Band Tests
+                // 4. Pro Band Testing & Telemetry Lab
                 Section {
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.triggerSingleCardSequenceTest()
+                    } label: {
+                        Label("Test chuỗi 3 nhịp 1 thẻ duy nhất (3s→6s→9s)", systemImage: "bolt.horizontal.circle.fill")
+                            .fontWeight(.semibold)
+                    }
+
                     Button {
                         D3Haptics.light()
                         viewModel.triggerTestBuzz(doublePulseSample: false)
@@ -122,10 +175,23 @@ struct SettingsView: View {
                     } label: {
                         Label("Test bộ ký tự trên Band (sau 3s)", systemImage: "textformat")
                     }
+
+                    Button {
+                        D3Haptics.light()
+                        showTelemetrySheet = true
+                    } label: {
+                        HStack {
+                            Label("Nhật ký Viterbi GPS (debug)", systemImage: "doc.text.magnifyingglass")
+                            Spacer()
+                            Text("\(viewModel.telemetryLog.count) dòng")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
-                    Text("Kiểm tra ngay trên cổ tay")
+                    Text("Phòng Test trên cổ tay")
                 } footer: {
-                    Text("Bấm nút test xong hãy khóa màn hình iPhone ngay trong 3 giây để iOS đẩy thông báo ANCS sang Band 11 Pro.")
+                    Text("Bấm nút test xong hãy khóa màn hình iPhone ngay trong 3 giây để kiểm chứng rung & tự thay thẻ ANCS trên Band 11 Pro.")
                 }
 
                 // 5. Voice & App Experience
@@ -134,14 +200,6 @@ struct SettingsView: View {
                         ForEach(VoiceMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
-                    }
-
-                    HStack {
-                        Text("Trạng thái tai nghe")
-                        Spacer()
-                        Text(viewModel.voiceCoach.isHeadphoneConnected ? "Đã kết nối" : "Chưa nối tai nghe")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(viewModel.voiceCoach.isHeadphoneConnected ? p.emerald : .secondary)
                     }
 
                     Toggle("Giữ sáng màn hình iPhone khi dẫn đường", isOn: $viewModel.settings.keepPhoneScreenAwake)
@@ -169,7 +227,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Checklist bắt buộc để Band 11 Pro luôn rung")
                 } footer: {
-                    Text("BandNav v1.2.0 • Viterbi 3D Cockpit cho Huawei Band 11 Pro")
+                    Text("BandNav v1.2.1 • Viterbi 3D Cockpit & Test Lab cho Huawei Band 11 Pro")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -177,11 +235,18 @@ struct SettingsView: View {
             .tint(p.signal)
             .navigationTitle("Cài đặt")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                Task { await viewModel.notifier.refreshAuthorizationStatus() }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { dismiss() }
                         .fontWeight(.bold)
                 }
+            }
+            .sheet(isPresented: $showTelemetrySheet) {
+                telemetryLogSheet(palette: p)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
             }
             .overlay(alignment: .bottom) {
                 if let toast = viewModel.toastMessage {
@@ -197,6 +262,78 @@ struct SettingsView: View {
                 }
             }
             .animation(D3Spring.soft, value: viewModel.toastMessage)
+        }
+    }
+
+    private func diagnosticRow(title: String, ok: Bool, hint: String, palette p: D3Palette) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(ok ? p.emerald : p.amber)
+            Text(title)
+                .font(.subheadline)
+            Spacer()
+            Text(hint)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(ok ? p.emerald : p.amber)
+        }
+    }
+
+    private func telemetryLogSheet(palette p: D3Palette) -> some View {
+        NavigationStack {
+            Group {
+                if viewModel.telemetryLog.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.largeTitle)
+                            .foregroundStyle(p.textMuted)
+                        Text("Chưa có dữ liệu hành trình")
+                            .font(.headline)
+                        Text("Chạy thử 3D hoặc dẫn đường ngoài đường rồi quay lại đây để xem & copy log Viterbi.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 30)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(viewModel.telemetryLog.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(p.textPrimary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(14)
+                    }
+                }
+            }
+            .background(p.bgCanvas.ignoresSafeArea())
+            .navigationTitle("Nhật ký Viterbi (60 dòng)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Xóa", role: .destructive) {
+                        viewModel.clearTelemetryLog()
+                    }
+                    .disabled(viewModel.telemetryLog.isEmpty)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack(spacing: 12) {
+                        Button("Copy") {
+                            D3Haptics.success()
+                            viewModel.copyTelemetryLogToClipboard()
+                        }
+                        .fontWeight(.bold)
+                        .disabled(viewModel.telemetryLog.isEmpty)
+
+                        Button("Đóng") {
+                            showTelemetrySheet = false
+                        }
+                    }
+                }
+            }
         }
     }
 }

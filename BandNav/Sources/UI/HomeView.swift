@@ -296,11 +296,11 @@ struct HomeView: View {
             // Scrollable Bento Content
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    quickPOIChipsRow(palette: p)
-
                     if viewModel.hasClipboardURLHint {
                         clipboardSuggestionCard(palette: p)
                     }
+
+                    quickPOIChipsRow(palette: p)
 
                     if !viewModel.searchResults.isEmpty {
                         searchResultsList(palette: p)
@@ -368,8 +368,13 @@ struct HomeView: View {
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .focused($isSearchFocused)
-                .onChange(of: viewModel.searchQuery) { _, newValue in
-                    viewModel.onSearchQueryChanged(newValue)
+                .onChange(of: viewModel.searchQuery) { oldValue, newValue in
+                    let delta = newValue.count - oldValue.count
+                    if delta >= 8 && GoogleMapsLinkParser.looksLikeMapLinkOrCoords(newValue) {
+                        isSearchFocused = false
+                        D3Haptics.medium()
+                    }
+                    viewModel.onSearchQueryChanged(newValue, previousValue: oldValue)
                 }
                 .onSubmit {
                     isSearchFocused = false
@@ -417,17 +422,35 @@ struct HomeView: View {
             }
 
             HStack(spacing: 8) {
-                PasteButton(payloadType: String.self) { strings in
-                    isSearchFocused = false
-                    D3Haptics.light()
-                    viewModel.handlePastedStrings(strings)
-                }
-                .buttonStyle(.bordered)
-                .labelStyle(.titleAndIcon)
-                .tint(p.signal)
-                .buttonBorderShape(.roundedRectangle(radius: D3Radius.row))
+                if viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    PasteButton(payloadType: String.self) { strings in
+                        isSearchFocused = false
+                        D3Haptics.medium()
+                        viewModel.handlePastedStrings(strings)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .labelStyle(.titleAndIcon)
+                    .tint(p.signal)
+                    .buttonBorderShape(.roundedRectangle(radius: D3Radius.row))
 
-                if !viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Spacer(minLength: 4)
+
+                    Text("Dán link / địa chỉ là đi ngay • \(avoidanceShortText)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                } else {
+                    PasteButton(payloadType: String.self) { strings in
+                        isSearchFocused = false
+                        D3Haptics.medium()
+                        viewModel.handlePastedStrings(strings)
+                    }
+                    .buttonStyle(.bordered)
+                    .labelStyle(.titleAndIcon)
+                    .tint(p.signal)
+                    .buttonBorderShape(.roundedRectangle(radius: D3Radius.row))
+
                     Button {
                         isSearchFocused = false
                         D3Haptics.medium()
@@ -448,12 +471,6 @@ struct HomeView: View {
                         )
                     }
                     .buttonStyle(D3TactileButtonStyle())
-                } else {
-                    Spacer(minLength: 0)
-                    Text(avoidanceShortText)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(p.textSecondary)
-                        .lineLimit(1)
                 }
             }
         }

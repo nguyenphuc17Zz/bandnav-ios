@@ -1,18 +1,34 @@
 import Foundation
 import Combine
 import UserNotifications
+import AVFoundation
+import UIKit
+
+struct NotificationDiagnostics: Equatable, Sendable {
+    var isAuthorized: Bool = false
+    var lockScreenEnabled: Bool = false
+    var soundEnabled: Bool = false
+    var showPreviewsAlways: Bool = false
+
+    var allReadyForBandANCS: Bool {
+        isAuthorized && lockScreenEnabled && soundEnabled && showPreviewsAlways
+    }
+}
 
 /// Delivers ANCS-optimized local notifications to Huawei Band 11 Pro.
-/// Always attaches `sound = .default` and `.timeSensitive` so Band 11 Pro reliably vibrates and wakes up.
+/// Always attaches `sound = .default` and `.active` so Band 11 Pro reliably vibrates and wakes up on free Apple IDs.
 final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = BandNotifier()
 
     @Published private(set) var isAuthorized: Bool = false
+    @Published private(set) var diagnostics = NotificationDiagnostics()
 
     private let center = UNUserNotificationCenter.current()
     private let categoryId = "BANDNAV_TURN_ALERT"
     private let stateLock = NSLock()
     private var activeTurnNotificationIds: [String] = []
+    private var sequenceTask: Task<Void, Never>?
+    private var testKeepAlivePlayer: AVAudioPlayer?
 
     private override init() {
         super.init()
@@ -34,7 +50,7 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
     func requestAuthorization() async -> Bool {
         do {
             let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-            await MainActor.run { self.isAuthorized = granted }
+            await refreshAuthorizationStatus()
             return granted
         } catch {
             return false
@@ -44,7 +60,16 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
     func refreshAuthorizationStatus() async {
         let settings = await center.notificationSettings()
         let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
-        await MainActor.run { self.isAuthorized = allowed }
+        let diag = NotificationDiagnostics(
+            isAuthorized: allowed,
+            lockScreenEnabled: settings.lockScreenSetting == .enabled,
+            soundEnabled: settings.soundSetting == .enabled,
+            showPreviewsAlways: settings.showPreviewsSetting == .always
+        )
+        await MainActor.run {
+            self.isAuthorized = allowed
+            self.diagnostics = diag
+        }
     }
 
     /// Fires a turn notification immediately over ANCS (plus a 1.3s follow-up pulse if `doublePulse` is true).
@@ -110,21 +135,103 @@ final class BandNotifier: NSObject, ObservableObject, UNUserNotificationCenterDe
         )
         let event: NavigationEvent = doublePulseSample ? .imminent(sampleSnap) : .prepare(sampleSnap)
         let payload = BandNotificationFormatter.format(event: event, settings: settings)
-        send(payload, delaySeconds: 3.0)
+        send(payload, delaySeconds: 3.0, replacePrevious: settings.singleCardOnBand)
+    }
+
+    /// Schedules a 3-step live ANCS sequence (+3s -> +6s -> +9s) while keeping app awake in background
+    /// so user can lock iPhone once and watch Band 11 Pro replace 250m -> 120m -> 50m NGAY into ONE single card!
+    func scheduleSingleCardSequenceTest(settings: NavSettings) {
+        sequenceTask?.cancel()
+        sequenceTask = Task { [weak self] in
+            guard let self else { return }
+            let bgTaskId = await MainActor.run { () -> UIBackgroundTaskIdentifier in
+                self.startBriefTestKeepAlive()
+                return UIApplication.shared.beginBackgroundTask(withName: "BandNavANCSSequenceTest")
+            }
+
+            defer {
+                Task { @MainActor in
+                    self.stopBriefTestKeepAlive()
+                    if bgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgTaskId)
+                    }
+                }
+            }
+
+            let stages: [(delay: UInt64, dist: Double, imminent: Bool)] = [
+                (3_000_000_000, 250, false),
+                (3_000_000_000, 120, false),
+                (3_000_000_000, 50, true)
+            ]
+
+            for stage in stages {
+                try? await Task.sleep(nanoseconds: stage.delay)
+                guard !Task.isCancelled else { return }
+                let snap = NavigationSnapshot(
+                    currentStepIndex: 0,
+                    totalSteps: 2,
+                    upcomingManeuver: .right,
+                    onRoadName: "Điện Biên Phủ",
+                    toRoadName: "Nguyễn Thị Minh Khai",
+                    destinationName: "Chợ Bến Thành",
+                    distanceToTurnMeters: stage.dist,
+                    nextSegmentLengthMeters: 900,
+                    remainingRouteMeters: 1500,
+                    remainingDurationSeconds: 240,
+                    speedMetersPerSecond: 10,
+                    lookAheadTurn: nil,
+                    isOffRoute: false,
+                    prepareThresholdMeters: 250,
+                    imminentThresholdMeters: 50
+                )
+                let event: NavigationEvent = stage.imminent ? .imminent(snap) : .prepare(snap)
+                let payload = BandNotificationFormatter.format(event: event, settings: settings)
+                self.send(payload, delaySeconds: 0, replacePrevious: settings.singleCardOnBand)
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
     }
 
     /// Schedules a 3-second delayed font rendering test card on Band 11 Pro.
     func scheduleFontTest(style: SymbolStyle) {
         let payload = BandNotificationFormatter.fontTestPayload(style: style)
-        send(payload, delaySeconds: 3.0)
+        send(payload, delaySeconds: 3.0, replacePrevious: true)
     }
 
     func clearDeliveredNavigationAlerts() {
+        sequenceTask?.cancel()
+        sequenceTask = nil
         stateLock.lock()
         activeTurnNotificationIds.removeAll()
         stateLock.unlock()
         center.removeAllPendingNotificationRequests()
         center.removeAllDeliveredNotifications()
+    }
+
+    @MainActor
+    private func startBriefTestKeepAlive() {
+        guard testKeepAlivePlayer == nil else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if let url = Bundle.main.url(forResource: "silence", withExtension: "wav") {
+                let player = try AVAudioPlayer(contentsOf: url)
+                player.numberOfLoops = -1
+                player.volume = 0.0
+                player.prepareToPlay()
+                player.play()
+                testKeepAlivePlayer = player
+            }
+        } catch {
+            testKeepAlivePlayer = nil
+        }
+    }
+
+    @MainActor
+    private func stopBriefTestKeepAlive() {
+        testKeepAlivePlayer?.stop()
+        testKeepAlivePlayer = nil
     }
 
     private func scheduleNotification(id: String, title: String, body: String, delaySeconds: TimeInterval) {

@@ -640,4 +640,34 @@ final class BandNavCoreTests: XCTestCase {
         XCTAssertEqual(merged[1].maneuver, .right)
         XCTAssertEqual(merged[1].roadName, "Lê Đức Thọ")
     }
+
+    func testSmartPasteExtractsMapLinkFromNoisyZaloChatAndInlineCoordinates() {
+        // 1. Noisy Zalo message with a restaurant website FIRST and a Google Maps link SECOND + zero-width space
+        let noisyZalo = "Quán ngon lắm https://example.com/menu\nTối ra đây nha\u{200B}: https://maps.app.goo.gl/jMr8mVmSKsQhRnQU9"
+        XCTAssertTrue(GoogleMapsLinkParser.looksLikeMapLinkOrCoords(noisyZalo))
+        if case let .needsRedirect(url, _) = GoogleMapsLinkParser.parse(input: noisyZalo) {
+            XCTAssertEqual(url.absoluteString, "https://maps.app.goo.gl/jMr8mVmSKsQhRnQU9")
+        } else {
+            XCTFail("Expected parser to pick Google Maps URL over restaurant website URL")
+        }
+
+        // 2. Single-line paste: "Hồ Câu Tôm 3 Anh https://maps.app.goo.gl/jMr8mVmSKsQhRnQU9"
+        let singleLine = "Hồ Câu Tôm 3 Anh https://maps.app.goo.gl/jMr8mVmSKsQhRnQU9"
+        if case let .needsRedirect(url2, label2) = GoogleMapsLinkParser.parse(input: singleLine) {
+            XCTAssertEqual(url2.absoluteString, "https://maps.app.goo.gl/jMr8mVmSKsQhRnQU9")
+            XCTAssertEqual(label2, "Hồ Câu Tôm 3 Anh")
+        } else {
+            XCTFail("Expected single-line label + redirect URL extraction")
+        }
+
+        // 3. Inline coordinates inside chat message
+        let chatCoords = "Nhà anh ở đây nè: 10.85581, 106.65818"
+        XCTAssertTrue(GoogleMapsLinkParser.looksLikeMapLinkOrCoords(chatCoords))
+        if case let .coordinate(c, _) = GoogleMapsLinkParser.parse(input: chatCoords) {
+            XCTAssertEqual(c.latitude, 10.85581, accuracy: 0.00001)
+            XCTAssertEqual(c.longitude, 106.65818, accuracy: 0.00001)
+        } else {
+            XCTFail("Expected inline coordinates extraction from chat message")
+        }
+    }
 }

@@ -72,9 +72,21 @@ struct SavedPlacesSheet: View {
                             .autocorrectionDisabled()
 
                         PasteButton(payloadType: String.self) { strings in
-                            if let first = strings.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                            let combined = strings
+                                .map { GoogleMapsLinkParser.sanitizePastedText($0) }
+                                .filter { !$0.isEmpty }
+                                .joined(separator: "\n")
+                            if !combined.isEmpty {
                                 D3Haptics.light()
-                                addressOrLink = first
+                                addressOrLink = combined
+                                if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    switch GoogleMapsLinkParser.parse(input: combined) {
+                                    case .coordinate(_, let label), .needsRedirect(_, let label):
+                                        if let label, !label.isEmpty { name = label }
+                                    case .searchQuery:
+                                        break
+                                    }
+                                }
                             }
                         }
                         .buttonStyle(.bordered)

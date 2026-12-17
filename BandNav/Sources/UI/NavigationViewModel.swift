@@ -56,6 +56,7 @@ final class NavigationViewModel: ObservableObject {
     @Published private(set) var bandPulseTick: Int = 0
     @Published private(set) var lastBandPayload: BandAlertPayload?
     @Published private(set) var arrivalSummary: ArrivalSummary?
+    @Published private(set) var telemetryLog: [String] = []
     @Published private(set) var isSimulating4x: Bool = false
     @Published private(set) var isRerouting: Bool = false
 
@@ -82,6 +83,7 @@ final class NavigationViewModel: ObservableObject {
     private var searchDebounceTask: Task<Void, Never>?
     private var gpsWatchdogTimer: Timer?
     private var lastLockScreenUpdateDate: Date = .distantPast
+    private var lastTelemetryLogDate: Date = .distantPast
     private var clipboardHintDismissedChangeCount: Int = -1
     private var cancellables = Set<AnyCancellable>()
 
@@ -201,18 +203,27 @@ final class NavigationViewModel: ObservableObject {
     }
 
     func handlePastedStrings(_ strings: [String]) {
-        guard let combined = strings.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+        // Join ALL non-empty pasted items (Google Maps iOS often places [Title, URL] as 2 separate pasteboard items!)
+        let combined = strings
+            .map { GoogleMapsLinkParser.sanitizePastedText($0) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !combined.isEmpty else {
+            showToast("Bộ nhớ tạm đang trống.")
             return
         }
         dismissClipboardHint()
+        activePOICategory = nil
+        searchQuery = ""
+        searchResults = []
         resolveAndPreview(input: combined, autoStartIfAllowed: false)
     }
 
     // MARK: - Search & Route Preview
 
-    func onSearchQueryChanged(_ newValue: String) {
+    func onSearchQueryChanged(_ newValue: String, previousValue: String = "") {
         searchDebounceTask?.cancel()
-        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = GoogleMapsLinkParser.sanitizePastedText(newValue)
         if let activePOI = activePOICategory, trimmed != activePOI.label {
             activePOICategory = nil
         }
@@ -221,10 +232,18 @@ final class NavigationViewModel: ObservableObject {
             isSearching = false
             return
         }
-        // If user pasted a URL or raw coordinates, don't spam MKLocalSearch autocomplete
+
+        // Smart Auto-Resolve: if the user just pasted a Google/Apple Maps link or coordinates into the box,
+        // skip the extra button tap and open Route Preview immediately!
         if GoogleMapsLinkParser.looksLikeMapLinkOrCoords(trimmed) {
             searchResults = []
             isSearching = false
+            let deltaChars = newValue.count - previousValue.count
+            if deltaChars >= 8 {
+                dismissClipboardHint()
+                searchQuery = ""
+                resolveAndPreview(input: trimmed, autoStartIfAllowed: false)
+            }
             return
         }
 
@@ -484,13 +503,52 @@ final class NavigationViewModel: ObservableObject {
         }
 
         if simulate4x {
-            showToast("Đang chạy thử 4x — bạn có thể khóa màn hình iPhone để test rung trên Band!")
-            simulator.start(route: route)
+            let speedTag = "\(Int(simulator.speedMultiplier))x"
+            showToast("Đang chạy thử \(speedTag) — khóa màn hình iPhone vẫn chạy nền & rung đều trên Band!")
+            simulator.start(route: route, remoteControlActive: settings.bandRemoteControlEnabled)
         } else {
             locationService.startNavigationTracking()
             startGPSWatchdog()
         }
+        recordTelemetry("START \(simulate4x ? "SIM" : "LIVE") \(route.destinationName) (\(route.steps.count) bước)")
         updateIdleTimer()
+    }
+
+    // MARK: - Interactive Simulator Lab Actions
+
+    func cycleSimulatorSpeed() {
+        simulator.cycleSpeedMultiplier()
+        let speedTag = "\(Int(simulator.speedMultiplier))x"
+        showToast("Tốc độ chạy thử: \(speedTag)")
+        recordTelemetry("SIM speed -> \(speedTag)")
+    }
+
+    func toggleSimulatorRedLight() {
+        simulator.toggleRedLightPause()
+        let msg = simulator.isPausedRedLight
+            ? "Giả lập dừng đèn đỏ (0 km/h) — Band sẽ im lặng 100%"
+            : "Tiếp tục chạy mô phỏng"
+        showToast(msg)
+        recordTelemetry(simulator.isPausedRedLight ? "SIM red-light pause" : "SIM resume")
+    }
+
+    func simulatorJumpToNextTurn() {
+        let curIdx = activeSnapshot?.currentStepIndex ?? 0
+        simulator.jumpToNextTurn(currentStepIndex: curIdx)
+        showToast("Đã nhảy tới gần khúc cua kế tiếp")
+        recordTelemetry("SIM jump -> next turn from S#\(curIdx)")
+    }
+
+    func simulatorInjectOffRoute() {
+        simulator.injectOffRouteTest()
+        showToast("Giả lập lệch đường 75m (3 nhịp) → sẽ tự tính lại tuyến!")
+        recordTelemetry("SIM inject OFF-ROUTE 75m")
+    }
+
+    func simulatorInjectWrongWay() {
+        simulator.injectWrongWayTest()
+        showToast("Giả lập chạy ngược chiều 180° (3 nhịp) → Viterbi sẽ tính lại tuyến!")
+        recordTelemetry("SIM inject WRONG-WAY 180°")
     }
 
     func stopNavigation(clearAlerts: Bool = false, returnToHome: Bool = true) {
@@ -672,6 +730,33 @@ final class NavigationViewModel: ObservableObject {
         }
     }
 
+    func triggerSingleCardSequenceTest() {
+        Task {
+            let granted = await notifier.requestAuthorization()
+            guard granted else {
+                errorMessage = "Vui lòng bật quyền Thông báo cho BandNav trong Cài đặt iPhone."
+                return
+            }
+            notifier.scheduleSingleCardSequenceTest(settings: settings)
+            showToast("Khóa màn hình ngay! Band sẽ nhận chuỗi 250m → 120m → 50m (3s/nhịp)")
+        }
+    }
+
+    func openAppSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    func copyTelemetryLogToClipboard() {
+        let text = telemetryLog.isEmpty ? "Chưa có nhật ký hành trình." : telemetryLog.joined(separator: "\n")
+        UIPasteboard.general.string = text
+        showToast("Đã copy \(telemetryLog.count) dòng nhật ký Viterbi")
+    }
+
+    func clearTelemetryLog() {
+        telemetryLog.removeAll()
+    }
+
     // MARK: - Internal Engine Wiring
 
     private func wireCallbacks() {
@@ -762,8 +847,51 @@ final class NavigationViewModel: ObservableObject {
         }
 
         for event in tick.events {
+            recordTelemetry(formatTelemetryLine(snapshot: tick.snapshot, course: courseDegrees, event: event))
             handleEngineEvent(event, route: route)
         }
+
+        if tick.events.isEmpty && timestamp.timeIntervalSince(lastTelemetryLogDate) >= 2.0 {
+            lastTelemetryLogDate = timestamp
+            recordTelemetry(formatTelemetryLine(snapshot: tick.snapshot, course: courseDegrees, event: nil))
+        }
+    }
+
+    private func recordTelemetry(_ line: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let stamped = "[\(formatter.string(from: Date()))] \(line)"
+        telemetryLog.append(stamped)
+        if telemetryLog.count > 60 {
+            telemetryLog.removeFirst(telemetryLog.count - 60)
+        }
+    }
+
+    private func formatTelemetryLine(snapshot: NavigationSnapshot, course: Double, event: NavigationEvent?) -> String {
+        let stepTag = "S#\(snapshot.currentStepIndex + 1)/\(max(1, snapshot.totalSteps))"
+        let dist = Int(snapshot.distanceToTurnMeters.rounded())
+        let speed = Int(snapshot.speedKmh.rounded())
+        let courseStr = course >= 0 ? "\(Int(course.rounded()))°" : "-"
+        let roadStr = snapshot.matchedRoadBearing.map { "\(Int($0.rounded()))°" } ?? "-"
+        let offTag = snapshot.isOffRoute ? " OFF" : ""
+        let eventTag: String
+        if let event {
+            switch event {
+            case .started: eventTag = " → STARTED"
+            case .postTurnConfirmed: eventTag = " → POST-TURN"
+            case .prepare: eventTag = " → PREPARE"
+            case .countdownUpdate: eventTag = " → COUNTDOWN"
+            case .imminent: eventTag = " → IMMINENT"
+            case .straightHeartbeat: eventTag = " → STRAIGHT"
+            case .rerouteRequested: eventTag = " → REROUTE"
+            case .gpsLost: eventTag = " → GPS-LOST"
+            case .arrived: eventTag = " → ARRIVED"
+            case .idleAutoStopped: eventTag = " → IDLE-STOP"
+            }
+        } else {
+            eventTag = ""
+        }
+        return "\(stepTag) d=\(dist)m v=\(speed) c=\(courseStr)/r=\(roadStr)\(offTag)\(eventTag)"
     }
 
     private func blendHeading(current: Double, target: Double, alpha: Double) -> Double {
@@ -813,6 +941,9 @@ final class NavigationViewModel: ObservableObject {
                 if let newRoute = outcome.routes.first {
                     activeRoute = newRoute
                     engine?.updateRoute(newRoute, now: Date())
+                    if isSimulating4x {
+                        simulator.switchToReroutedRoute(newRoute)
+                    }
                     let snap = engine?.startSnapshot()
                     activeSnapshot = snap
                     if let snap {

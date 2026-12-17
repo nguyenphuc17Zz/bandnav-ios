@@ -236,7 +236,7 @@ struct ActiveNavigationView: View {
                         .frame(width: 7, height: 7)
                     Text(
                         viewModel.isSimulating4x
-                            ? "CHẠY THỬ 3D 4x"
+                            ? (viewModel.simulator.isPausedRedLight ? "ĐÈN ĐỎ • 0 KM/H" : "CHẠY THỬ 3D • \(Int(viewModel.simulator.speedMultiplier))x")
                             : (viewModel.isRerouting ? "ĐANG TÍNH LẠI ĐƯỜNG…" : "ĐANG DẪN ĐƯỜNG")
                     )
                     .font(.system(size: 10, weight: .heavy))
@@ -424,6 +424,12 @@ struct ActiveNavigationView: View {
                 .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
             }
 
+            // Interactive Simulator Lab Bar (visible ONLY during simulation, hidden 100% on real rides!)
+            if viewModel.isSimulating4x {
+                simulatorLabBar(palette: p)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             // Speedometer Dial (Left) + Live Band ANCS Pop Pill (Right)
             HStack(alignment: .bottom, spacing: 10) {
                 SpeedometerDial(speedKmh: Int((snap?.speedKmh ?? 0).rounded()))
@@ -487,7 +493,7 @@ struct ActiveNavigationView: View {
                     }
                 }
 
-                // Giant 1-hand Controls: Resend to Band + 0.8s Hold-to-Stop
+                // Giant 1-hand Instant Controls: Resend to Band + 1-Tap Stop
                 HStack(spacing: 10) {
                     Button {
                         D3Haptics.medium()
@@ -516,10 +522,27 @@ struct ActiveNavigationView: View {
                     }
                     .buttonStyle(D3TactileButtonStyle())
 
-                    HoldToStopButton(duration: 0.8) {
+                    Button {
+                        D3Haptics.medium()
                         viewModel.stopNavigation(clearAlerts: false)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 13, weight: .bold))
+                            Text("Dừng")
+                                .font(.system(size: 15, weight: .heavy))
+                        }
+                        .padding(.horizontal, 12)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .fill(p.rose)
+                        )
+                        .shadow(color: p.rose.opacity(0.28), radius: 10, y: 4)
                     }
-                    .frame(maxWidth: .infinity)
+                    .buttonStyle(D3TactileButtonStyle())
                 }
             }
             .padding(16)
@@ -529,6 +552,107 @@ struct ActiveNavigationView: View {
         .padding(.bottom, 8)
         .animation(D3Spring.pop, value: isFollowingUser)
         .animation(D3Spring.pop, value: showBandPreviewPopover)
+    }
+
+    // MARK: - Interactive Simulator Lab Bar (Sofa Testing Only)
+
+    private func simulatorLabBar(palette p: D3Palette) -> some View {
+        let isRedLight = viewModel.simulator.isPausedRedLight
+        let speedLabel = "\(Int(viewModel.simulator.speedMultiplier))x"
+
+        return ScrollView(.horizontal) {
+            HStack(spacing: 7) {
+                Button {
+                    D3Haptics.light()
+                    viewModel.cycleSimulatorSpeed()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "gauge.with.dots.needle.67percent")
+                            .font(.system(size: 11, weight: .heavy))
+                        Text(speedLabel)
+                            .font(.system(size: 12, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(p.signal)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(p.signalSubtle))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Button {
+                    D3Haptics.light()
+                    viewModel.toggleSimulatorRedLight()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isRedLight ? "play.fill" : "pause.fill")
+                            .font(.system(size: 11, weight: .heavy))
+                        Text(isRedLight ? "Chạy tiếp" : "Đèn đỏ")
+                            .font(.system(size: 12, weight: .heavy))
+                    }
+                    .foregroundStyle(isRedLight ? Color(hex: 0x141416) : p.textPrimary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(isRedLight ? p.amber : p.bgTray))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Button {
+                    D3Haptics.light()
+                    viewModel.simulatorJumpToNextTurn()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "forward.end.fill")
+                            .font(.system(size: 11, weight: .heavy))
+                        Text("Cua kế")
+                            .font(.system(size: 12, weight: .heavy))
+                    }
+                    .foregroundStyle(p.textPrimary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(p.bgTray))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Button {
+                    D3Haptics.medium()
+                    viewModel.simulatorInjectOffRoute()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.left.circle.fill")
+                            .font(.system(size: 11, weight: .heavy))
+                        Text("Lệch 75m")
+                            .font(.system(size: 12, weight: .heavy))
+                    }
+                    .foregroundStyle(p.rose)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(p.roseSubtle))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Button {
+                    D3Haptics.medium()
+                    viewModel.simulatorInjectWrongWay()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11, weight: .heavy))
+                        Text("Ngược 180°")
+                            .font(.system(size: 12, weight: .heavy))
+                    }
+                    .foregroundStyle(p.amber)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(p.amberSubtle))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
+        .scrollIndicators(.hidden)
+        .d3FloatingSurface(radius: 999)
     }
 
     // MARK: - Live Band Pill & Mini OLED Wrist Card

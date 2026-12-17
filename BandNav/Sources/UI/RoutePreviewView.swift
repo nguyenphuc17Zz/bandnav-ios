@@ -411,7 +411,7 @@ struct RoutePreviewView: View {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(p.amber)
-                        Text("Chạy thử 3D tua nhanh 4x (test tại nhà)")
+                        Text("Chạy thử 3D tại nhà (1x–8x, khóa máy OK)")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(p.textPrimary)
                     }
