@@ -154,15 +154,15 @@ public enum ManeuverType: Codable, Equatable, Hashable, Sendable {
             if let d = turnDeltaDegrees, d > 0 { return .uTurnRight }
             return .uTurnLeft
         }
-        if lower.contains("đích") || lower.contains("destination") || lower.contains("đã đến") || lower.contains("arrive") {
+        if lower.contains("điểm đến") || lower.contains("đích") || lower.contains("destination") || lower.contains("đã đến") || lower.contains("arrive") {
             return .arrive
         }
-        if lower.contains("rẽ ngoặt trái") || lower.contains("sharp left") { return .sharpLeft }
-        if lower.contains("rẽ ngoặt phải") || lower.contains("sharp right") { return .sharpRight }
-        if lower.contains("chếch sang trái") || lower.contains("nhẹ sang trái") || lower.contains("slight left") || lower.contains("keep left") { return .slightLeft }
-        if lower.contains("chếch sang phải") || lower.contains("nhẹ sang phải") || lower.contains("slight right") || lower.contains("keep right") { return .slightRight }
-        if lower.contains("rẽ trái") || lower.contains("quẹo trái") || lower.contains("turn left") { return .left }
-        if lower.contains("rẽ phải") || lower.contains("quẹo phải") || lower.contains("turn right") { return .right }
+        if lower.contains("rẽ ngoặt trái") || lower.contains("ngoặt trái") || lower.contains("sharp left") { return .sharpLeft }
+        if lower.contains("rẽ ngoặt phải") || lower.contains("ngoặt phải") || lower.contains("sharp right") { return .sharpRight }
+        if lower.contains("chếch sang trái") || lower.contains("nhẹ sang trái") || lower.contains("giữ làn trái") || lower.contains("giữ bên trái") || lower.contains("slight left") || lower.contains("keep left") { return .slightLeft }
+        if lower.contains("chếch sang phải") || lower.contains("nhẹ sang phải") || lower.contains("giữ làn phải") || lower.contains("giữ bên phải") || lower.contains("slight right") || lower.contains("keep right") { return .slightRight }
+        if lower.contains("rẽ trái") || lower.contains("quẹo trái") || lower.contains("sang trái") || lower.contains("turn left") { return .left }
+        if lower.contains("rẽ phải") || lower.contains("quẹo phải") || lower.contains("sang phải") || lower.contains("turn right") { return .right }
         if lower.contains("nhập vào") || lower.contains("merge") { return .merge }
         if lower.contains("đi thẳng") || lower.contains("tiếp tục") || lower.contains("continue") || lower.contains("head ") {
             if let d = turnDeltaDegrees {

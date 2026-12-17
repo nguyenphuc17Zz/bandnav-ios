@@ -515,4 +515,41 @@ final class BandNavCoreTests: XCTestCase {
             XCTFail("Expected postTurnConfirmed right after turning onto a long new road")
         }
     }
+
+    func testNeverSticksOnPassedShortLeftTurnAndHandlesVNArrivalPhrase() {
+        // 1. Vietnamese Apple MapKit "Điểm đến ở bên trái" MUST be .arrive, NEVER .left!
+        XCTAssertEqual(ManeuverType.inferFromInstruction("Điểm đến nằm ở bên trái", turnDeltaDegrees: -90), .arrive)
+
+        // 2. Simulate starting/cutting past a tiny 0m stub + 15m left-turn alley straight onto the main road approaching a Right turn
+        let p0 = Coordinate(latitude: 10.85500, longitude: 106.65800)
+        let p1 = Coordinate(latitude: 10.85515, longitude: 106.65800) // ~16m North
+        let p2 = Coordinate(latitude: 10.85515, longitude: 106.65780) // ~22m West (short left turn)
+        let p3 = Coordinate(latitude: 10.85515, longitude: 106.65500) // ~306m West along Hẻm 1264
+        let p4 = Coordinate(latitude: 10.85700, longitude: 106.65500) // ~205m North onto Lê Đức Thọ (Right turn!)
+
+        let stub = RouteStep(index: 0, instruction: "", roadName: nil, maneuver: .depart, distanceMeters: 0, durationSeconds: 1, startCoordinate: p0, endCoordinate: p0, polyline: [p0, p0])
+        let s1 = RouteStep(index: 1, instruction: "Đi trên Hẻm 41", roadName: "Hẻm 41", maneuver: .depart, distanceMeters: p0.distance(to: p1), durationSeconds: 5, startCoordinate: p0, endCoordinate: p1, polyline: [p0, p1])
+        let s2 = RouteStep(index: 2, instruction: "Rẽ trái vào Hẻm 1264", roadName: "Hẻm 1264", maneuver: .left, distanceMeters: p1.distance(to: p2), durationSeconds: 5, startCoordinate: p1, endCoordinate: p2, polyline: [p1, p2])
+        let s3 = RouteStep(index: 3, instruction: "Đi thẳng trên Hẻm 1264", roadName: "Hẻm 1264", maneuver: .straight, distanceMeters: p2.distance(to: p3), durationSeconds: 30, startCoordinate: p2, endCoordinate: p3, polyline: [p2, p3])
+        let s4 = RouteStep(index: 4, instruction: "Rẽ phải vào Lê Đức Thọ", roadName: "Lê Đức Thọ", maneuver: .right, distanceMeters: p3.distance(to: p4), durationSeconds: 25, startCoordinate: p3, endCoordinate: p4, polyline: [p3, p4])
+
+        let route = NavigationRoute(
+            name: "Gò Vấp Alley Skip", summary: "", engineUsed: .appleMapKit,
+            destinationName: "Đích", destinationCoordinate: p4,
+            distanceMeters: 550, durationSeconds: 65,
+            steps: [stub, s1, s2, s3, s4], polyline: [p0, p1, p2, p3, p4]
+        )
+
+        let engine = TurnByTurnEngine(route: route, settings: NavSettings())
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Rider is already on s3 (50m before p3 approaching the Right turn onto Lê Đức Thọ!)
+        let riderNearRightTurn = Coordinate(latitude: 10.85515, longitude: 106.65545)
+        let tick = engine.processLocation(riderNearRightTurn, speedMetersPerSecond: 10, timestamp: t0)
+
+        // Engine MUST snap forward straight to s3 (index 3) and announce RIGHT onto Lê Đức Thọ — NEVER stuck on 10m LEFT!
+        XCTAssertEqual(tick.snapshot.currentStepIndex, 3)
+        XCTAssertEqual(tick.snapshot.upcomingManeuver, .right)
+        XCTAssertEqual(tick.snapshot.toRoadName, "Lê Đức Thọ")
+    }
 }

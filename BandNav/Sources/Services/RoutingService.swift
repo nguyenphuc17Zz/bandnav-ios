@@ -118,13 +118,17 @@ final class RoutingService {
         var steps: [RouteStep] = []
         var prevEndBearing: Double?
 
-        // Drop tiny zero-length final arrival stub steps so last step is always a rideable road
-        let filteredSteps = rawSteps.enumerated().filter { idx, step in
-            if idx == rawSteps.count - 1 && step.distance < 5 && rawSteps.count > 1 {
-                return false
+        // Drop zero/stub Apple MapKit steps (< 5m, especially the notorious 0m departure stub at index 0 and arrival stub at the end)
+        // so step[0] is ALWAYS the real first rideable road segment and never freezes at "10m" before moving!
+        let droppedFirstRoadName: String? = {
+            if let first = rawSteps.first, first.distance < 5.0 {
+                return RoadNameExtractor.extract(from: first.instructions)
             }
-            return true
-        }.map(\.element)
+            return nil
+        }()
+
+        let nonStubSteps = rawSteps.filter { $0.distance >= 5.0 }
+        let filteredSteps = nonStubSteps.isEmpty ? rawSteps : nonStubSteps
 
         for (i, mkStep) in filteredSteps.enumerated() {
             let pts = extractCoordinates(from: mkStep.polyline)
@@ -150,11 +154,13 @@ final class RoutingService {
             let stepInstruction = mkStep.instructions.isEmpty
                 ? (i == 0 ? "Bắt đầu hành trình" : BandNotificationFormatter.actionTitleCase(for: maneuver))
                 : mkStep.instructions
+            let extractedRoad = RoadNameExtractor.extract(from: stepInstruction)
+                ?? (i == 0 ? droppedFirstRoadName : nil)
 
             steps.append(RouteStep(
                 index: steps.count,
                 instruction: stepInstruction,
-                roadName: RoadNameExtractor.extract(from: stepInstruction),
+                roadName: extractedRoad,
                 maneuver: maneuver,
                 distanceMeters: mkStep.distance,
                 durationSeconds: stepDuration,

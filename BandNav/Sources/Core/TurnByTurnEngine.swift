@@ -211,8 +211,13 @@ public final class TurnByTurnEngine {
             return NavigationTickResult(snapshot: snap, events: events)
         }
 
-        // 3. Emit start announcement on first fix
+        // 3. Snap/advance step BEFORE emitting start announcement so we never announce a stale turn already behind the rider
         let justStarted = !hasStarted
+        let previousStepIndex = currentStepIndex
+        advanceStepIfNeeded(for: coordinate)
+        let didAdvanceStep = currentStepIndex > previousStepIndex
+
+        // 4. Emit start announcement on first fix (reflecting the actual current step!)
         if justStarted {
             hasStarted = true
             let startSnap = buildSnapshot(at: coordinate, speedMps: speedMps, isOffRoute: false)
@@ -225,11 +230,6 @@ public final class TurnByTurnEngine {
                 lastStraightHeartbeatRemaining = startSnap.distanceToTurnMeters
             }
         }
-
-        // 4. Advance step if user completed the turn and entered next segment
-        let previousStepIndex = currentStepIndex
-        advanceStepIfNeeded(for: coordinate)
-        let didAdvanceStep = currentStepIndex > previousStepIndex
 
         // 5. Evaluate off-route against entire route polyline
         let routeProjection = PolylineDecoder.project(coordinate, onto: route.polyline)
@@ -364,24 +364,62 @@ public final class TurnByTurnEngine {
     }
 
     private func advanceStepIfNeeded(for coordinate: Coordinate) {
+        // Phase A: Tight sequential step transitions (and instant skip of < 5m stub steps)
         while currentStepIndex + 1 < route.steps.count {
             let currentStep = route.steps[currentStepIndex]
             let nextStep = route.steps[currentStepIndex + 1]
 
+            if currentStep.distanceMeters < 5.0 {
+                currentStepIndex += 1
+                lastStraightHeartbeatRemaining = nil
+                continue
+            }
+
             let curProj = PolylineDecoder.project(coordinate, onto: currentStep.polyline)
             let nextProj = PolylineDecoder.project(coordinate, onto: nextStep.polyline)
 
-            let nearCurrentEnd = coordinate.distance(to: currentStep.endCoordinate) <= Constants.stepAdvanceEndRadiusMeters
-            let pastCurrentMajority = curProj.remainingDistanceMeters <= min(30.0, max(12.0, currentStep.distanceMeters * 0.25))
-            let clearlyOnNextStep = nextProj.distanceMeters <= 32.0 &&
-                (nextProj.distanceMeters + 12.0 < curProj.distanceMeters || pastCurrentMajority)
+            let clearlyCloserToNext = nextProj.distanceMeters <= 32.0 &&
+                (nextProj.distanceMeters + 8.0 < curProj.distanceMeters)
+            let clearedCornerOntoNext = curProj.remainingDistanceMeters <= 12.0 &&
+                nextProj.distanceMeters <= 35.0 &&
+                nextProj.distanceMeters <= curProj.distanceMeters + 5.0
 
-            if (nearCurrentEnd && nextProj.distanceMeters <= 45.0) || clearlyOnNextStep {
+            if clearlyCloserToNext || clearedCornerOntoNext {
                 currentStepIndex += 1
                 lastStraightHeartbeatRemaining = nil
             } else {
                 break
             }
+        }
+
+        // Phase B: Global forward catch-up across remaining steps.
+        // Prevents ever freezing on a passed micro-step (e.g. "10m Quẹo trái") when the rider is already
+        // riding along a later segment (e.g. step[i+2] approaching "Quẹo phải") after GPS lag or cutting an alley!
+        guard currentStepIndex + 1 < route.steps.count else { return }
+        let curStep = route.steps[currentStepIndex]
+        let curProj = PolylineDecoder.project(coordinate, onto: curStep.polyline)
+
+        guard curProj.distanceMeters > 28.0 || curProj.remainingDistanceMeters <= 12.0 else {
+            return
+        }
+
+        var bestDistance = Double.greatestFiniteMagnitude
+        var candidateDistances: [(index: Int, distance: Double)] = []
+
+        for j in (currentStepIndex + 1)..<route.steps.count {
+            let proj = PolylineDecoder.project(coordinate, onto: route.steps[j].polyline)
+            if proj.distanceMeters <= 38.0 && proj.distanceMeters + 10.0 < curProj.distanceMeters {
+                candidateDistances.append((j, proj.distanceMeters))
+                if proj.distanceMeters < bestDistance {
+                    bestDistance = proj.distanceMeters
+                }
+            }
+        }
+
+        // Pick the earliest future step within 8m of the closest match (protects loop/out-and-back routes)
+        if let matched = candidateDistances.first(where: { $0.distance <= bestDistance + 8.0 }) {
+            currentStepIndex = matched.index
+            lastStraightHeartbeatRemaining = nil
         }
     }
 
