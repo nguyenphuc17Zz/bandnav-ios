@@ -98,30 +98,62 @@ extension Color {
     }
 }
 
-// MARK: - Reusable Floating Surface Modifier
+// MARK: - Hybrid Apple Maps Frosted Glass vs High-Contrast Sunlight Card
+
+enum D3SurfaceStyle {
+    /// Subtle frosted glass (`.ultraThinMaterial` + crisp specular edge) for floating map controls & compact pills.
+    case frostedGlass
+    /// High-contrast nearly-opaque paper/obsidian card for effortless legibility in direct midday Saigon sun.
+    case highContrastCard
+}
 
 struct D3FloatingSurfaceModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
+    let style: D3SurfaceStyle
 
     func body(content: Content) -> some View {
         let p = D3Palette(scheme: colorScheme)
+        let tintFill: Color = {
+            switch style {
+            case .frostedGlass:
+                return p.isLight ? Color.white.opacity(0.66) : Color(hex: 0x141417, alpha: 0.72)
+            case .highContrastCard:
+                return p.bgCard.opacity(p.isLight ? 0.96 : 0.94)
+            }
+        }()
+        let borderColor: Color = {
+            switch style {
+            case .frostedGlass:
+                return p.isLight ? Color.white.opacity(0.82) : Color.white.opacity(0.15)
+            case .highContrastCard:
+                return p.borderSubtle
+            }
+        }()
+
         content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(p.bgCard)
-                    .shadow(color: p.shadowColor, radius: 18, x: 0, y: 8)
-            )
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(style == .frostedGlass ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial))
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(tintFill)
+                }
+                .shadow(color: p.shadowColor, radius: style == .frostedGlass ? 12 : 18, x: 0, y: style == .frostedGlass ? 5 : 8)
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(p.borderSubtle, lineWidth: 1)
+                    .strokeBorder(borderColor, lineWidth: 1)
                     .allowsHitTesting(false)
             )
     }
 }
 
 extension View {
-    func d3FloatingSurface(radius: CGFloat = D3Radius.sheet) -> some View {
-        modifier(D3FloatingSurfaceModifier(cornerRadius: radius))
+    func d3FloatingSurface(
+        radius: CGFloat = D3Radius.sheet,
+        style: D3SurfaceStyle = .highContrastCard
+    ) -> some View {
+        modifier(D3FloatingSurfaceModifier(cornerRadius: radius, style: style))
     }
 }

@@ -21,19 +21,52 @@ struct ActiveNavigationView: View {
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
         let snap = viewModel.activeSnapshot
+        let splitRoute = splitRouteCoordinates(snapshot: snap)
+        let turnBeacon = upcomingTurnBeacon(snapshot: snap)
 
         Map(position: $cameraPosition) {
-            if routeCoordinates.count >= 2 {
-                MapPolyline(coordinates: routeCoordinates)
+            // 1. Traveled portion behind rider (dimmed neutral slate so remaining path pops immediately)
+            if splitRoute.traveled.count >= 2 {
+                MapPolyline(coordinates: splitRoute.traveled)
                     .stroke(
-                        Color.white.opacity(p.isLight ? 0.92 : 0.28),
-                        style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .round)
+                        Color.white.opacity(p.isLight ? 0.55 : 0.16),
+                        style: StrokeStyle(lineWidth: 9, lineCap: .round, lineJoin: .round)
                     )
-                MapPolyline(coordinates: routeCoordinates)
+                MapPolyline(coordinates: splitRoute.traveled)
+                    .stroke(
+                        Color.gray.opacity(p.isLight ? 0.45 : 0.36),
+                        style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                    )
+            }
+
+            // 2. Active remaining route ahead (vibrant Royal Signal Blue + crisp casing)
+            if splitRoute.remaining.count >= 2 {
+                MapPolyline(coordinates: splitRoute.remaining)
+                    .stroke(
+                        Color.white.opacity(p.isLight ? 0.94 : 0.28),
+                        style: StrokeStyle(lineWidth: 11.5, lineCap: .round, lineJoin: .round)
+                    )
+                MapPolyline(coordinates: splitRoute.remaining)
                     .stroke(
                         p.signal,
-                        style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round)
+                        style: StrokeStyle(lineWidth: 7.5, lineCap: .round, lineJoin: .round)
                     )
+            }
+
+            // 3. Upcoming intersection turn beacon anchored directly on the upcoming corner
+            if let beacon = turnBeacon {
+                Annotation("", coordinate: beacon.coordinate) {
+                    ZStack {
+                        Circle()
+                            .fill(beacon.isImminent ? p.amber : p.signal)
+                            .frame(width: 26, height: 26)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 2.5))
+                            .shadow(color: Color.black.opacity(0.28), radius: 5, y: 2)
+                        Image(systemName: D3ManeuverIcon.systemImage(for: beacon.maneuver))
+                            .font(.system(size: 12, weight: .black))
+                            .foregroundStyle(beacon.isImminent ? Color(hex: 0x141416) : .white)
+                    }
+                }
             }
 
             if viewModel.isSimulating4x,
@@ -71,7 +104,7 @@ struct ActiveNavigationView: View {
             )
             .tint(p.rose)
         }
-        .mapStyle(.standard(elevation: .realistic))
+        .mapStyle(viewModel.settings.mapStyle.swiftUIMapStyle(showsTraffic: viewModel.settings.showLiveTraffic))
         .mapControls { }
         .onChange(of: cameraPosition.positionedByUser) { _, byUser in
             if byUser && viewModel.arrivalSummary == nil && is3DCamera {
@@ -172,6 +205,11 @@ struct ActiveNavigationView: View {
 
             if let la = snap?.lookAheadTurn {
                 doubleTurnBanner(palette: p, lookAhead: la)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            } else if let follow = snap?.followingStepPreview,
+                      viewModel.simulator.lockCountdownRemaining == 0,
+                      viewModel.simulator.tunnelRemainingSeconds == 0 {
+                followingStepTab(palette: p, preview: follow)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -390,6 +428,28 @@ struct ActiveNavigationView: View {
 
                 Spacer(minLength: 0)
             }
+
+            // 3pt Turn-Proximity Fill Bar (250m -> 0m peripheral-vision countdown)
+            if !isOffRoute && !isArrive && distMeters <= 250.0 {
+                let fillFraction = max(0.04, min(1.0, 1.0 - (distMeters / 250.0)))
+                let barTrack: Color = useInvertedSurface ? Color.white.opacity(0.16) : p.bgTray
+                let barFill: Color = {
+                    if isImminent {
+                        return isDoublePulseImminent ? p.amber : (p.isLight ? p.signal : .white)
+                    }
+                    return p.signal
+                }()
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(barTrack)
+                        Capsule()
+                            .fill(barFill)
+                            .frame(width: max(8, geo.size.width * fillFraction))
+                    }
+                }
+                .frame(height: 3)
+                .padding(.top, 2)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -404,6 +464,35 @@ struct ActiveNavigationView: View {
                 .allowsHitTesting(false)
         )
         .animation(D3Spring.soft, value: useInvertedSurface)
+    }
+
+    private func followingStepTab(palette p: D3Palette, preview: LookAheadTurn) -> some View {
+        let labelText: String = {
+            if let road = preview.roadName, !road.isEmpty {
+                return road
+            }
+            return BandNotificationFormatter.actionTitleCase(for: preview.maneuver)
+        }()
+
+        return HStack {
+            HStack(spacing: 6) {
+                Text("Sau đó")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(p.textSecondary)
+                Image(systemName: D3ManeuverIcon.systemImage(for: preview.maneuver))
+                    .font(.system(size: 11, weight: .black))
+                    .foregroundStyle(p.signal)
+                Text(labelText)
+                    .font(.system(size: 12, weight: .heavy))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .d3FloatingSurface(radius: D3Radius.row, style: .frostedGlass)
+
+            Spacer(minLength: 0)
+        }
     }
 
     private func doubleTurnBanner(palette p: D3Palette, lookAhead la: LookAheadTurn) -> some View {
@@ -430,10 +519,12 @@ struct ActiveNavigationView: View {
         .shadow(color: p.amber.opacity(0.32), radius: 10, y: 4)
     }
 
-    // MARK: - Right Edge Floating Controls
+    // MARK: - Right Edge Floating Controls (Apple Maps Frosted Glass Rail)
 
     private func rightFloatingButtons(palette p: D3Palette) -> some View {
-        VStack(spacing: 10) {
+        let isVoiceMuted = viewModel.settings.voiceMode == .off
+
+        return VStack(spacing: 9) {
             if viewModel.arrivalSummary == nil {
                 D3MapCircleButton(
                     systemImage: "",
@@ -443,6 +534,21 @@ struct ActiveNavigationView: View {
                     is3DCamera.toggle()
                 }
             }
+
+            D3MapLayerMenuButton(
+                currentStyle: viewModel.settings.mapStyle,
+                showsTraffic: viewModel.settings.showLiveTraffic,
+                onSelectStyle: { viewModel.setMapStyle($0) },
+                onToggleTraffic: { viewModel.toggleLiveTraffic() }
+            )
+
+            D3MapCircleButton(
+                systemImage: isVoiceMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                tint: isVoiceMuted ? p.textMuted : p.signal
+            ) {
+                viewModel.toggleQuickVoiceMute()
+            }
+            .accessibilityLabel(isVoiceMuted ? "Bật giọng nói" : "Tắt giọng nói")
 
             D3MapCircleButton(
                 systemImage: colorScheme == .light ? "moon.fill" : "sun.max.fill",
@@ -508,6 +614,7 @@ struct ActiveNavigationView: View {
             // Speedometer Dial (Real ride) OR Compact Speed Pill (Simulation to keep 3D map spacious) + Live Band Pill
             HStack(alignment: .bottom, spacing: 10) {
                 if viewModel.isSimulating4x {
+                    let simMult = viewModel.simulator.activeEffectiveMultiplier
                     HStack(spacing: 4) {
                         Text("\(Int((snap?.speedKmh ?? 0).rounded()))")
                             .font(.system(size: 14, weight: .heavy, design: .rounded))
@@ -516,10 +623,16 @@ struct ActiveNavigationView: View {
                         Text("km/h")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(p.textMuted)
+                        if simMult > 1 {
+                            Text("• \(simMult)x")
+                                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(p.signal)
+                        }
                     }
                     .padding(.horizontal, 11)
                     .padding(.vertical, 8)
-                    .d3FloatingSurface(radius: 999)
+                    .d3FloatingSurface(radius: 999, style: .frostedGlass)
                 } else {
                     SpeedometerDial(speedKmh: Int((snap?.speedKmh ?? 0).rounded()))
                 }
@@ -548,16 +661,21 @@ struct ActiveNavigationView: View {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         if let snap {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
                                 Text(BandNotificationFormatter.formatMinutes(snap.remainingDurationSeconds))
                                     .font(.system(size: 21, weight: .heavy, design: .rounded))
                                     .monospacedDigit()
                                     .contentTransition(.numericText(value: snap.remainingDurationSeconds))
                                     .foregroundStyle(p.textPrimary)
-                                Text("• còn \(BandNotificationFormatter.formatDistanceShort(snap.remainingRouteMeters))")
+                                Text("• \(BandNotificationFormatter.formatDistanceShort(snap.remainingRouteMeters))")
                                     .font(.system(size: 13, weight: .bold, design: .rounded))
                                     .monospacedDigit()
                                     .foregroundStyle(p.textSecondary)
+                                Text("• tới \(BandNotificationFormatter.formatArrivalClock(remainingSeconds: snap.remainingDurationSeconds))")
+                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(p.emerald)
+                                    .lineLimit(1)
                             }
                         }
                         Text("Đích: \(route.destinationName)")
@@ -661,12 +779,12 @@ struct ActiveNavigationView: View {
             return "ĐÈN ĐỎ • 0 KM/H"
         }
         if sim.isAlertReadPacing {
-            return "AUTO TUA • ĐỌC THẺ BAND"
+            return "ĐỌC THẺ BAND • RỒI \(sim.speedMode.shortLabel.uppercased())"
         }
-        if sim.isSlowingForCorner {
-            return "AUTO TUA • PHANH CUA (1x)"
+        if sim.isSlowingForCorner && sim.isAutoCornerBrakeEnabled && sim.speedMode != .x1 {
+            return "PHANH CUA (1x) • RỒI \(sim.speedMode.shortLabel.uppercased())"
         }
-        return "\(sim.speedMode.shortLabel.uppercased()) • \(sim.activeEffectiveMultiplier)x"
+        return "CHẠY THỬ • \(sim.speedMode.shortLabel.uppercased())"
     }
 
     private func simulatorLabDeck(palette p: D3Palette) -> some View {
@@ -674,14 +792,8 @@ struct ActiveNavigationView: View {
         let isRedLight = sim.isPausedRedLight
         let displayFrac = isDraggingScrubber ? dragScrubberFraction : sim.progressFraction
         let displayMeters = displayFrac * sim.totalRouteMeters
-        let speedPillLabel: String = {
-            if sim.speedMode == .auto {
-                return sim.isSlowingForCorner ? "Auto→1x" : "Auto \(sim.activeEffectiveMultiplier)x"
-            }
-            return sim.isSlowingForCorner && sim.speedMode != .x1
-                ? "\(sim.speedMode.shortLabel)→1x"
-                : sim.speedMode.shortLabel
-        }()
+        let isBraking = sim.isSlowingForCorner && sim.isAutoCornerBrakeEnabled && sim.speedMode != .x1
+        let speedPillLabel = isBraking ? "\(sim.speedMode.shortLabel)→1x" : sim.speedMode.shortLabel
         let hasCollision = viewModel.alertCollisionCount > 0
 
         return VStack(spacing: 7) {
@@ -823,17 +935,17 @@ struct ActiveNavigationView: View {
                     viewModel.cycleSimulatorSpeed()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: sim.speedMode == .auto ? "bolt.fill" : "gauge.with.dots.needle.67percent")
+                        Image(systemName: isBraking ? "tortoise.fill" : "gauge.with.dots.needle.67percent")
                             .font(.system(size: 10, weight: .heavy))
                         Text(speedPillLabel)
                             .font(.system(size: 11, weight: .heavy, design: .rounded))
                             .monospacedDigit()
                             .lineLimit(1)
                     }
-                    .foregroundStyle(sim.isSlowingForCorner ? Color(hex: 0x141416) : p.signal)
+                    .foregroundStyle(isBraking ? Color(hex: 0x141416) : p.signal)
                     .padding(.horizontal, 10)
                     .frame(height: 32)
-                    .background(Capsule().fill(sim.isSlowingForCorner ? p.amber : p.signalSubtle))
+                    .background(Capsule().fill(isBraking ? p.amber : p.signalSubtle))
                 }
                 .buttonStyle(D3TactileButtonStyle())
 
@@ -888,6 +1000,23 @@ struct ActiveNavigationView: View {
             if isStressToolsExpanded {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
+                        Button {
+                            D3Haptics.light()
+                            viewModel.toggleSimulatorAutoCornerBrake()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: sim.isAutoCornerBrakeEnabled ? "checkmark.shield.fill" : "bolt.slash.fill")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text(sim.isAutoCornerBrakeEnabled ? "Phanh cua: BẬT" : "Phanh cua: TẮT")
+                                    .font(.system(size: 11, weight: .heavy))
+                            }
+                            .foregroundStyle(sim.isAutoCornerBrakeEnabled ? p.emerald : p.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(sim.isAutoCornerBrakeEnabled ? p.emeraldSubtle : p.bgTray))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+
                         Button {
                             D3Haptics.medium()
                             viewModel.toggleSimulatorGPSJitter()
@@ -980,7 +1109,7 @@ struct ActiveNavigationView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .d3FloatingSurface(radius: D3Radius.tile)
+        .d3FloatingSurface(radius: D3Radius.tile, style: .frostedGlass)
         .animation(D3Spring.soft, value: sim.isAlertReadPacing)
         .animation(D3Spring.pop, value: isStressToolsExpanded)
     }
@@ -1018,7 +1147,7 @@ struct ActiveNavigationView: View {
             }
             .padding(.horizontal, 13)
             .padding(.vertical, 9)
-            .d3FloatingSurface(radius: 999)
+            .d3FloatingSurface(radius: 999, style: .frostedGlass)
             .overlay(
                 Capsule()
                     .strokeBorder(bandPillPopped ? p.emerald : Color.clear, lineWidth: 2)
@@ -1161,7 +1290,7 @@ struct ActiveNavigationView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(summary.wasSimulated4x ? "MÔ PHỎNG AUTO" : "THỜI GIAN")
+                    Text(summary.wasSimulated4x ? "MÔ PHỎNG 3D" : "THỜI GIAN")
                         .font(.system(size: 10, weight: .heavy))
                         .tracking(0.5)
                         .foregroundStyle(p.textMuted)
@@ -1267,10 +1396,57 @@ struct ActiveNavigationView: View {
         .padding(.bottom, 8)
     }
 
-    // MARK: - 3D Camera & Free-Look Helpers
+    // MARK: - 3D Camera, Dynamic Auto-Zoom & 2-Tone Route Helpers
 
-    private var routeCoordinates: [CLLocationCoordinate2D] {
-        route.polyline.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+    private struct TurnBeacon {
+        let coordinate: CLLocationCoordinate2D
+        let maneuver: ManeuverType
+        let isImminent: Bool
+    }
+
+    private func splitRouteCoordinates(snapshot snap: NavigationSnapshot?) -> (traveled: [CLLocationCoordinate2D], remaining: [CLLocationCoordinate2D]) {
+        let poly = route.polyline
+        guard poly.count >= 2 else { return ([], []) }
+
+        let polyLen = PolylineDecoder.totalLength(poly)
+        guard polyLen > 1.0 else {
+            return ([], poly.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) })
+        }
+
+        let fraction: Double
+        if viewModel.isSimulating4x {
+            fraction = viewModel.simulator.progressFraction
+        } else if let matched = snap?.matchedProgressMeters, route.distanceMeters > 1.0 {
+            fraction = max(0.0, min(1.0, matched / route.distanceMeters))
+        } else if let rem = snap?.remainingRouteMeters, route.distanceMeters > 1.0 {
+            fraction = max(0.0, min(1.0, 1.0 - (rem / route.distanceMeters)))
+        } else {
+            fraction = 0.0
+        }
+
+        let splitMeters = fraction * polyLen
+        let parts = PolylineDecoder.split(polyline: poly, atDistance: splitMeters)
+        return (
+            traveled: parts.traveled.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) },
+            remaining: parts.remaining.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+        )
+    }
+
+    private func upcomingTurnBeacon(snapshot snap: NavigationSnapshot?) -> TurnBeacon? {
+        guard viewModel.arrivalSummary == nil,
+              let snap,
+              snap.upcomingManeuver != .arrive,
+              snap.distanceToTurnMeters > 10.0,
+              route.steps.indices.contains(snap.currentStepIndex) else {
+            return nil
+        }
+        let corner = route.steps[snap.currentStepIndex].endCoordinate
+        let isImminent = snap.distanceToTurnMeters <= snap.imminentThresholdMeters
+        return TurnBeacon(
+            coordinate: CLLocationCoordinate2D(latitude: corner.latitude, longitude: corner.longitude),
+            maneuver: snap.upcomingManeuver,
+            isImminent: isImminent
+        )
     }
 
     private var currentDisplayCoordinate: CLLocationCoordinate2D? {
@@ -1334,10 +1510,30 @@ struct ActiveNavigationView: View {
         let targetCam: MapCamera
 
         if is3DCamera, let user = currentDisplayCoordinate {
-            // Project camera target ~48m ahead along live heading so rider chevron sits comfortably below center
+            // Dynamic Apple Maps-grade Auto-Zoom: close-up 185m near corners (<= 120m), wide 360-405m on straightaways!
+            let distToTurn = viewModel.activeSnapshot?.distanceToTurnMeters ?? 300.0
+            let speedKmh = viewModel.activeSnapshot?.speedKmh ?? 30.0
+            let cameraDistance: Double
+            let cameraPitch: Double
+            let forwardMeters: Double
+
+            if distToTurn <= 120.0 {
+                cameraDistance = 185.0
+                cameraPitch = 66.0
+                forwardMeters = 32.0
+            } else if distToTurn <= 260.0 {
+                let t = (distToTurn - 120.0) / 140.0
+                cameraDistance = 185.0 + 115.0 * t
+                cameraPitch = 66.0 - 5.0 * t
+                forwardMeters = 32.0 + 18.0 * t
+            } else {
+                cameraDistance = speedKmh >= 45.0 ? 405.0 : 360.0
+                cameraPitch = 56.0
+                forwardMeters = 60.0
+            }
+
             let heading = viewModel.liveHeading
             let rad = heading * .pi / 180.0
-            let forwardMeters = 48.0
             let dLat = (forwardMeters * cos(rad)) / 111_132.92
             let dLon = (forwardMeters * sin(rad)) / max(1.0, 111_319.49 * cos(user.latitude * .pi / 180.0))
             let lookAheadCenter = CLLocationCoordinate2D(
@@ -1346,9 +1542,9 @@ struct ActiveNavigationView: View {
             )
             targetCam = MapCamera(
                 centerCoordinate: lookAheadCenter,
-                distance: 290,
+                distance: cameraDistance,
                 heading: heading,
-                pitch: 62
+                pitch: cameraPitch
             )
         } else {
             // 2D full-route overview

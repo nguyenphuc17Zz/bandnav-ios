@@ -57,7 +57,7 @@ struct RoutePreviewView: View {
             )
             .tint(p.rose)
         }
-        .mapStyle(.standard(elevation: .realistic))
+        .mapStyle(viewModel.settings.mapStyle.swiftUIMapStyle(showsTraffic: viewModel.settings.showLiveTraffic))
         .mapControls { }
         .ignoresSafeArea()
         .onAppear { fitCameraToSelectedRoute(animated: false) }
@@ -132,7 +132,7 @@ struct RoutePreviewView: View {
                 .foregroundStyle(p.textPrimary)
                 .padding(.horizontal, 13)
                 .padding(.vertical, 10)
-                .d3FloatingSurface(radius: 999)
+                .d3FloatingSurface(radius: 999, style: .frostedGlass)
             }
             .buttonStyle(D3TactileButtonStyle())
 
@@ -145,6 +145,13 @@ struct RoutePreviewView: View {
             Spacer(minLength: 4)
 
             VStack(spacing: 8) {
+                D3MapLayerMenuButton(
+                    currentStyle: viewModel.settings.mapStyle,
+                    showsTraffic: viewModel.settings.showLiveTraffic,
+                    onSelectStyle: { viewModel.setMapStyle($0) },
+                    onToggleTraffic: { viewModel.toggleLiveTraffic() }
+                )
+
                 D3MapCircleButton(
                     systemImage: colorScheme == .light ? "moon.fill" : "sun.max.fill",
                     tint: colorScheme == .light ? p.textPrimary : p.amber
@@ -324,15 +331,20 @@ struct RoutePreviewView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                                         Text(BandNotificationFormatter.formatMinutes(route.durationSeconds))
                                             .font(.system(size: 19, weight: .heavy, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(p.textPrimary)
                                         Text("• \(BandNotificationFormatter.formatDistanceShort(route.distanceMeters))")
-                                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                                            .font(.system(size: 13, weight: .bold, design: .rounded))
                                             .monospacedDigit()
                                             .foregroundStyle(p.textSecondary)
+                                        Text("• tới \(BandNotificationFormatter.formatArrivalClock(remainingSeconds: route.durationSeconds))")
+                                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                                            .monospacedDigit()
+                                            .foregroundStyle(p.emerald)
+                                            .lineLimit(1)
                                     }
                                     Text(route.summary)
                                         .font(.system(size: 12, weight: .medium))
@@ -412,7 +424,7 @@ struct RoutePreviewView: View {
                             Image(systemName: "bolt.fill")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(p.amber)
-                            Text("Chạy thử 3D (Auto Tua)")
+                            Text("Chạy thử 3D (tự phanh cua)")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(p.textPrimary)
                                 .lineLimit(1)

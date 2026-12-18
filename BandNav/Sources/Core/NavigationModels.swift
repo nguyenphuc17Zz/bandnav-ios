@@ -733,6 +733,20 @@ public enum AppAppearance: String, Codable, CaseIterable, Sendable, Identifiable
     }
 }
 
+public enum MapDisplayStyle: String, Codable, CaseIterable, Sendable, Identifiable {
+    case standard
+    case hybrid
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .standard: return "Chuẩn 3D"
+        case .hybrid: return "Vệ tinh 3D"
+        }
+    }
+}
+
 public struct NavSettings: Codable, Equatable, Sendable {
     public var routingEngine: RoutingEngineChoice = .appleMapKit
     public var avoidHighways: Bool = true
@@ -753,6 +767,8 @@ public struct NavSettings: Codable, Equatable, Sendable {
     public var bandRemoteControlEnabled: Bool = false
     public var instantStartForSavedPlaces: Bool = false
     public var appearance: AppAppearance = .light
+    public var mapStyle: MapDisplayStyle = .standard
+    public var showLiveTraffic: Bool = true
     public var googleMonthlySoftCap: Int = 850
 
     public init() {}
@@ -777,6 +793,8 @@ public struct NavSettings: Codable, Equatable, Sendable {
         case bandRemoteControlEnabled
         case instantStartForSavedPlaces
         case appearance
+        case mapStyle
+        case showLiveTraffic
         case googleMonthlySoftCap
     }
 
@@ -801,6 +819,8 @@ public struct NavSettings: Codable, Equatable, Sendable {
         bandRemoteControlEnabled = try c.decodeIfPresent(Bool.self, forKey: .bandRemoteControlEnabled) ?? false
         instantStartForSavedPlaces = try c.decodeIfPresent(Bool.self, forKey: .instantStartForSavedPlaces) ?? false
         appearance = try c.decodeIfPresent(AppAppearance.self, forKey: .appearance) ?? .light
+        mapStyle = try c.decodeIfPresent(MapDisplayStyle.self, forKey: .mapStyle) ?? .standard
+        showLiveTraffic = try c.decodeIfPresent(Bool.self, forKey: .showLiveTraffic) ?? true
         googleMonthlySoftCap = try c.decodeIfPresent(Int.self, forKey: .googleMonthlySoftCap) ?? 850
     }
 }

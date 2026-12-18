@@ -65,7 +65,7 @@ struct HomeView: View {
                         }
                     }
                 }
-                .mapStyle(.standard(elevation: .realistic))
+                .mapStyle(viewModel.settings.mapStyle.swiftUIMapStyle(showsTraffic: viewModel.settings.showLiveTraffic))
                 .mapControls { }
                 .ignoresSafeArea()
                 .onAppear {
@@ -101,9 +101,16 @@ struct HomeView: View {
                 .padding(.top, 8)
                 .animation(D3Spring.soft, value: viewModel.toastMessage)
 
-                // Floating Map Controls (3D/2D + Recenter) hovering cleanly above Sheet
+                // Floating Map Controls (Layers + 3D/2D + Recenter) hovering cleanly above Sheet
                 if !isSheetExpanded {
                     VStack(spacing: 10) {
+                        D3MapLayerMenuButton(
+                            currentStyle: viewModel.settings.mapStyle,
+                            showsTraffic: viewModel.settings.showLiveTraffic,
+                            onSelectStyle: { viewModel.setMapStyle($0) },
+                            onToggleTraffic: { viewModel.toggleLiveTraffic() }
+                        )
+
                         D3MapCircleButton(
                             systemImage: "",
                             tint: is3DMap ? p.signal : p.textPrimary,
@@ -179,7 +186,7 @@ struct HomeView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .d3FloatingSurface(radius: 999)
+            .d3FloatingSurface(radius: 999, style: .frostedGlass)
 
             Spacer()
 
@@ -534,7 +541,7 @@ struct HomeView: View {
                         D3Haptics.medium()
                         viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: false)
                     } label: {
-                        Label("Random đường quanh bạn (Auto Tua)", systemImage: "die.face.5.fill")
+                        Label("Random đường quanh bạn (4x • phanh cua)", systemImage: "die.face.5.fill")
                     }
 
                     Button {

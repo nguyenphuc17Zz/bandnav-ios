@@ -441,6 +441,20 @@ public enum BandNotificationFormatter {
         return "\(mins) phút"
     }
 
+    /// Formats 24-hour arrival clock string (e.g., "08:15") from remaining travel seconds.
+    public static func formatArrivalClock(
+        remainingSeconds: Double,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> String {
+        let arrivalDate = now.addingTimeInterval(max(60.0, remainingSeconds))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: arrivalDate)
+    }
+
     private static func cleanName(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

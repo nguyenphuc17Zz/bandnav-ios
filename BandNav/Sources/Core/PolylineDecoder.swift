@@ -158,6 +158,49 @@ public enum PolylineDecoder {
         let prev = polyline[polyline.count - 2]
         return (last, prev.bearing(to: last))
     }
+
+    /// Splits a polyline cleanly at `distanceAlongMeters` into `(traveled, remaining)` segments
+    /// with an exact interpolated junction vertex so 2-tone route lines meet seamlessly under the rider!
+    public static func split(
+        polyline: [Coordinate],
+        atDistance distanceAlongMeters: Double
+    ) -> (traveled: [Coordinate], remaining: [Coordinate]) {
+        guard polyline.count >= 2 else { return ([], polyline) }
+        if distanceAlongMeters <= 0.5 {
+            return ([], polyline)
+        }
+
+        var traversed = 0.0
+        var traveled: [Coordinate] = [polyline[0]]
+
+        for i in 0..<(polyline.count - 1) {
+            let a = polyline[i]
+            let b = polyline[i + 1]
+            let len = a.distance(to: b)
+            if traversed + len >= distanceAlongMeters && len > 0.001 {
+                let frac = max(0.0, min(1.0, (distanceAlongMeters - traversed) / len))
+                let splitPoint = Coordinate(
+                    latitude: a.latitude + (b.latitude - a.latitude) * frac,
+                    longitude: a.longitude + (b.longitude - a.longitude) * frac
+                )
+                if traveled.last?.distance(to: splitPoint) ?? 1.0 > 0.1 {
+                    traveled.append(splitPoint)
+                }
+                var remaining: [Coordinate] = [splitPoint]
+                if splitPoint.distance(to: b) > 0.1 {
+                    remaining.append(b)
+                }
+                if i + 2 < polyline.count {
+                    remaining.append(contentsOf: polyline[(i + 2)...])
+                }
+                return (traveled, remaining)
+            }
+            traversed += len
+            traveled.append(b)
+        }
+
+        return (polyline, [])
+    }
 }
 
 // MARK: - Continuous 1D Viterbi Map-Matching Route Index (Google Maps / Mapbox Style)

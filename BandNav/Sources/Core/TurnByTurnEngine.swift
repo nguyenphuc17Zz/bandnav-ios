@@ -27,11 +27,13 @@ public struct NavigationSnapshot: Equatable, Sendable {
     public let remainingDurationSeconds: Double
     public let speedMetersPerSecond: Double
     public let lookAheadTurn: LookAheadTurn?
+    public let followingStepPreview: LookAheadTurn?
     public let isOffRoute: Bool
     public let prepareThresholdMeters: Double
     public let imminentThresholdMeters: Double
     public let snappedCoordinate: Coordinate?
     public let matchedRoadBearing: Double?
+    public let matchedProgressMeters: Double?
 
     public init(
         currentStepIndex: Int,
@@ -46,11 +48,13 @@ public struct NavigationSnapshot: Equatable, Sendable {
         remainingDurationSeconds: Double,
         speedMetersPerSecond: Double,
         lookAheadTurn: LookAheadTurn?,
+        followingStepPreview: LookAheadTurn? = nil,
         isOffRoute: Bool,
         prepareThresholdMeters: Double,
         imminentThresholdMeters: Double,
         snappedCoordinate: Coordinate? = nil,
-        matchedRoadBearing: Double? = nil
+        matchedRoadBearing: Double? = nil,
+        matchedProgressMeters: Double? = nil
     ) {
         self.currentStepIndex = currentStepIndex
         self.totalSteps = totalSteps
@@ -64,11 +68,13 @@ public struct NavigationSnapshot: Equatable, Sendable {
         self.remainingDurationSeconds = remainingDurationSeconds
         self.speedMetersPerSecond = speedMetersPerSecond
         self.lookAheadTurn = lookAheadTurn
+        self.followingStepPreview = followingStepPreview
         self.isOffRoute = isOffRoute
         self.prepareThresholdMeters = prepareThresholdMeters
         self.imminentThresholdMeters = imminentThresholdMeters
         self.snappedCoordinate = snappedCoordinate
         self.matchedRoadBearing = matchedRoadBearing
+        self.matchedProgressMeters = matchedProgressMeters
     }
 
     public var speedKmh: Double {
@@ -608,6 +614,7 @@ public final class TurnByTurnEngine {
         let toRoadName: String?
         let nextSegmentLength: Double?
         var lookAhead: LookAheadTurn?
+        var followingPreview: LookAheadTurn?
 
         if idx + 1 < route.steps.count {
             let nextStep = route.steps[idx + 1]
@@ -615,20 +622,33 @@ public final class TurnByTurnEngine {
             toRoadName = nextStep.roadName ?? (idx + 1 == route.steps.count - 1 ? route.destinationName : nil)
             nextSegmentLength = nextStep.distanceMeters
 
-            if nextStep.distanceMeters < Constants.doubleTurnLookAheadMeters,
-               idx + 2 < route.steps.count {
+            if idx + 2 < route.steps.count {
                 let afterNext = route.steps[idx + 2]
-                lookAhead = LookAheadTurn(
+                let preview = LookAheadTurn(
                     distanceMeters: nextStep.distanceMeters,
                     maneuver: afterNext.maneuver,
                     roadName: afterNext.roadName
                 )
+                followingPreview = preview
+                if nextStep.distanceMeters < Constants.doubleTurnLookAheadMeters {
+                    lookAhead = preview
+                }
             }
         } else {
             upcomingManeuver = .arrive
             toRoadName = route.destinationName
             nextSegmentLength = nil
         }
+
+        let matchedProgress: Double = {
+            if let m = match, m.stepIndex == idx {
+                return m.progressMeters
+            }
+            if idx < geometryIndex.stepEndOffsets.count {
+                return max(0.0, geometryIndex.stepEndOffsets[idx] - distToTurn)
+            }
+            return max(0.0, geometryIndex.totalLengthMeters - remainingRoute)
+        }()
 
         return NavigationSnapshot(
             currentStepIndex: idx,
@@ -643,11 +663,13 @@ public final class TurnByTurnEngine {
             remainingDurationSeconds: remainingDuration,
             speedMetersPerSecond: speedMps,
             lookAheadTurn: lookAhead,
+            followingStepPreview: followingPreview,
             isOffRoute: isOffRoute,
             prepareThresholdMeters: th.prepare,
             imminentThresholdMeters: th.imminent,
             snappedCoordinate: snapped,
-            matchedRoadBearing: roadBearing
+            matchedRoadBearing: roadBearing,
+            matchedProgressMeters: matchedProgress
         )
     }
 }

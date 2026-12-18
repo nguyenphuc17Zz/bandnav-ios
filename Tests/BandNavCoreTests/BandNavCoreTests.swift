@@ -824,4 +824,42 @@ final class BandNavCoreTests: XCTestCase {
         XCTAssertFalse(jitterTick.snapshot.isOffRoute, "Viterbi must absorb ±18m alley GPS jitter cleanly")
         XCTAssertNotNil(jitterTick.snapshot.snappedCoordinate)
     }
+
+    func testPolylineSplitArrivalClockFollowingPreviewAndMapSettingsDefaults() throws {
+        // 1. PolylineDecoder.split divides a 200m straight line cleanly at 100m with shared junction vertex
+        let a = Coordinate(latitude: 10.7700, longitude: 106.7000)
+        let b = Coordinate(latitude: 10.7718, longitude: 106.7000) // ~200m North
+        let total = a.distance(to: b)
+        let split = PolylineDecoder.split(polyline: [a, b], atDistance: total * 0.5)
+        XCTAssertEqual(split.traveled.count, 2)
+        XCTAssertEqual(split.remaining.count, 2)
+        XCTAssertEqual(split.traveled.last?.latitude ?? 0, split.remaining.first?.latitude ?? 1, accuracy: 0.000001)
+        XCTAssertEqual(PolylineDecoder.totalLength(split.traveled), total * 0.5, accuracy: 1.0)
+        XCTAssertEqual(PolylineDecoder.totalLength(split.remaining), total * 0.5, accuracy: 1.0)
+
+        // 2. Arrival clock formatting (24h HH:mm)
+        let baseDate = ISO8601DateFormatter().date(from: "2026-12-18T01:00:00Z")! // 08:00 UTC+7
+        let utcPlus7 = TimeZone(secondsFromGMT: 7 * 3600)!
+        let clockStr = BandNotificationFormatter.formatArrivalClock(
+            remainingSeconds: 15 * 60,
+            now: baseDate,
+            timeZone: utcPlus7
+        )
+        XCTAssertEqual(clockStr, "08:15")
+
+        // 3. followingStepPreview is populated even when next leg is > 150m (powers Google Maps-style "Sau đó" tab)
+        let stress = SampleTestRouteBuilder.buildSaigonStressRoute()
+        let engine = TurnByTurnEngine(route: stress, settings: NavSettings())
+        let startSnap = engine.startSnapshot()
+        XCTAssertNil(startSnap.lookAheadTurn, "Next step is 340m > 150m, so amber double-turn banner should not fire")
+        XCTAssertNotNil(startSnap.followingStepPreview, "Following step preview must be populated for 'Sau đó' tab")
+        XCTAssertEqual(startSnap.followingStepPreview?.maneuver, .left)
+        XCTAssertEqual(startSnap.followingStepPreview?.roadName, "Nguyễn Đình Chiểu")
+
+        // 4. Backward-compatible NavSettings decoding for new v1.4.0 mapStyle & showLiveTraffic keys
+        let legacyJSON = #"{"appearance":"light"}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(NavSettings.self, from: legacyJSON)
+        XCTAssertEqual(decoded.mapStyle, .standard)
+        XCTAssertTrue(decoded.showLiveTraffic)
+    }
 }

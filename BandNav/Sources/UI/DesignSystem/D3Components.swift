@@ -14,7 +14,20 @@ struct D3TactileButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Circular Floating Map Icon Button
+// MARK: - Map Style Bridge (iOS 17 Realistic 3D + Live Traffic)
+
+extension MapDisplayStyle {
+    func swiftUIMapStyle(showsTraffic: Bool) -> MapStyle {
+        switch self {
+        case .standard:
+            return .standard(elevation: .realistic, pointsOfInterest: .all, showsTraffic: showsTraffic)
+        case .hybrid:
+            return .hybrid(elevation: .realistic, pointsOfInterest: .all, showsTraffic: showsTraffic)
+        }
+    }
+}
+
+// MARK: - Circular Floating Map Icon Button (Frosted Apple Maps Glass)
 
 struct D3MapCircleButton: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -25,6 +38,9 @@ struct D3MapCircleButton: View {
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
+        let glassTint = p.isLight ? Color.white.opacity(0.68) : Color(hex: 0x141417, alpha: 0.74)
+        let edgeColor = p.isLight ? Color.white.opacity(0.84) : Color.white.opacity(0.15)
+
         Button {
             D3Haptics.light()
             action()
@@ -41,11 +57,95 @@ struct D3MapCircleButton: View {
                 }
             }
             .frame(width: 42, height: 42)
-            .background(Circle().fill(p.bgCard))
-            .overlay(Circle().strokeBorder(p.borderSubtle, lineWidth: 1))
-            .shadow(color: p.shadowColor, radius: 10, x: 0, y: 4)
+            .background {
+                ZStack {
+                    Circle().fill(.ultraThinMaterial)
+                    Circle().fill(glassTint)
+                }
+                .shadow(color: p.shadowColor, radius: 10, x: 0, y: 4)
+            }
+            .overlay(Circle().strokeBorder(edgeColor, lineWidth: 1))
         }
         .buttonStyle(D3TactileButtonStyle())
+    }
+}
+
+// MARK: - Map Layer & Live Traffic Switcher Menu (Standard 3D / Satellite 3D / Traffic)
+
+struct D3MapLayerMenuButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let currentStyle: MapDisplayStyle
+    let showsTraffic: Bool
+    let onSelectStyle: (MapDisplayStyle) -> Void
+    let onToggleTraffic: () -> Void
+
+    var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+        let glassTint = p.isLight ? Color.white.opacity(0.68) : Color(hex: 0x141417, alpha: 0.74)
+        let edgeColor = p.isLight ? Color.white.opacity(0.84) : Color.white.opacity(0.15)
+
+        Menu {
+            Section("Chế độ bản đồ") {
+                Button {
+                    D3Haptics.light()
+                    onSelectStyle(.standard)
+                } label: {
+                    if currentStyle == .standard {
+                        Label("Chuẩn 3D", systemImage: "checkmark")
+                    } else {
+                        Label("Chuẩn 3D", systemImage: "map")
+                    }
+                }
+
+                Button {
+                    D3Haptics.light()
+                    onSelectStyle(.hybrid)
+                } label: {
+                    if currentStyle == .hybrid {
+                        Label("Vệ tinh 3D (soi hẻm)", systemImage: "checkmark")
+                    } else {
+                        Label("Vệ tinh 3D (soi hẻm)", systemImage: "globe.asia.australia.fill")
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                D3Haptics.light()
+                onToggleTraffic()
+            } label: {
+                if showsTraffic {
+                    Label("Kẹt xe trực tiếp: BẬT", systemImage: "checkmark.circle.fill")
+                } else {
+                    Label("Kẹt xe trực tiếp: TẮT", systemImage: "car.2")
+                }
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: currentStyle == .hybrid ? "globe.asia.australia.fill" : "map.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(currentStyle == .hybrid ? p.signal : p.textPrimary)
+                    .frame(width: 42, height: 42)
+                    .background {
+                        ZStack {
+                            Circle().fill(.ultraThinMaterial)
+                            Circle().fill(glassTint)
+                        }
+                        .shadow(color: p.shadowColor, radius: 10, x: 0, y: 4)
+                    }
+                    .overlay(Circle().strokeBorder(edgeColor, lineWidth: 1))
+
+                if showsTraffic {
+                    Circle()
+                        .fill(p.emerald)
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(p.bgCard, lineWidth: 1.5))
+                        .offset(x: -4, y: 4)
+                }
+            }
+        }
+        .accessibilityLabel("Lớp bản đồ và kẹt xe")
     }
 }
 
@@ -104,6 +204,8 @@ struct SpeedometerDial: View {
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
         let isFast = speedKmh >= 60
+        let glassTint = p.isLight ? Color.white.opacity(0.76) : Color(hex: 0x141417, alpha: 0.78)
+        let edgeColor = isFast ? p.amber : (p.isLight ? Color.white.opacity(0.86) : Color.white.opacity(0.16))
 
         VStack(spacing: 1) {
             Text("\(speedKmh)")
@@ -118,11 +220,16 @@ struct SpeedometerDial: View {
                 .foregroundStyle(p.textMuted)
         }
         .frame(width: 68, height: 68)
-        .background(Circle().fill(p.bgCard))
+        .background {
+            ZStack {
+                Circle().fill(.ultraThinMaterial)
+                Circle().fill(glassTint)
+            }
+            .shadow(color: p.shadowColor, radius: 14, x: 0, y: 6)
+        }
         .overlay(
-            Circle().strokeBorder(isFast ? p.amber : p.borderSubtle, lineWidth: isFast ? 2.5 : 1)
+            Circle().strokeBorder(edgeColor, lineWidth: isFast ? 2.5 : 1)
         )
-        .shadow(color: p.shadowColor, radius: 14, x: 0, y: 6)
         .animation(D3Spring.soft, value: isFast)
     }
 }
@@ -152,9 +259,15 @@ struct VehicleSpringPill: View {
             }
         }
         .padding(4)
-        .background(Capsule().fill(p.bgCard))
-        .overlay(Capsule().strokeBorder(p.borderSubtle, lineWidth: 1))
-        .shadow(color: p.shadowColor, radius: 12, x: 0, y: 4)
+        .background {
+            let glassTint = p.isLight ? Color.white.opacity(0.68) : Color(hex: 0x141417, alpha: 0.74)
+            ZStack {
+                Capsule().fill(.ultraThinMaterial)
+                Capsule().fill(glassTint)
+            }
+            .shadow(color: p.shadowColor, radius: 12, x: 0, y: 4)
+        }
+        .overlay(Capsule().strokeBorder(p.isLight ? Color.white.opacity(0.84) : Color.white.opacity(0.15), lineWidth: 1))
     }
 
     private func pillButton(

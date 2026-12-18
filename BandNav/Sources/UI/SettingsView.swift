@@ -152,7 +152,7 @@ struct SettingsView: View {
                         D3Haptics.medium()
                         viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: false)
                     } label: {
-                        Label("Random đường thật quanh bạn (Auto Tua)", systemImage: "die.face.5.fill")
+                        Label("Random đường thật quanh bạn (4x • phanh cua)", systemImage: "die.face.5.fill")
                             .fontWeight(.semibold)
                             .foregroundStyle(p.signal)
                     }
@@ -254,6 +254,14 @@ struct SettingsView: View {
                             Text(app.displayName).tag(app)
                         }
                     }
+
+                    Picker("Chế độ bản đồ 3D", selection: $viewModel.settings.mapStyle) {
+                        ForEach(MapDisplayStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+
+                    Toggle("Hiển thị kẹt xe trực tiếp (Live Traffic)", isOn: $viewModel.settings.showLiveTraffic)
                 } header: {
                     Text("Giọng nói & Trải nghiệm")
                 }
@@ -271,7 +279,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Checklist bắt buộc để Band 11 Pro luôn rung")
                 } footer: {
-                    Text("BandNav v1.3.0 • Pro Test Lab, Auto-Tua & Viterbi 3D")
+                    Text("BandNav v1.4.0 • Flagship 3D Map, Auto-Zoom & Pro Test Lab")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }

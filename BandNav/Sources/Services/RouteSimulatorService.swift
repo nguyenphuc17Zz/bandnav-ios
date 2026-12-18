@@ -4,7 +4,6 @@ import AVFoundation
 import UIKit
 
 enum SimulatorSpeedMode: String, CaseIterable, Equatable {
-    case auto
     case x1
     case x2
     case x4
@@ -12,7 +11,6 @@ enum SimulatorSpeedMode: String, CaseIterable, Equatable {
 
     var shortLabel: String {
         switch self {
-        case .auto: return "Auto"
         case .x1: return "1x"
         case .x2: return "2x"
         case .x4: return "4x"
@@ -20,30 +18,40 @@ enum SimulatorSpeedMode: String, CaseIterable, Equatable {
         }
     }
 
+    var multiplier: Double {
+        switch self {
+        case .x1: return 1.0
+        case .x2: return 2.0
+        case .x4: return 4.0
+        case .x8: return 8.0
+        }
+    }
+
     var next: SimulatorSpeedMode {
         let all = Self.allCases
-        guard let idx = all.firstIndex(of: self) else { return .auto }
+        guard let idx = all.firstIndex(of: self) else { return .x4 }
         return all[(idx + 1) % all.count]
     }
 }
 
 /// Interactive 4 Hz motorbike route simulator with:
-/// - Smart Auto-Cruise (`Auto`: 6x-8x on straightaways -> anti-overshoot brake to true 1x <= 280m before turns)
-/// - 4.5s / 5.2s Band Alert Read Pacing (skippable, never pauses on straight-road heartbeats)
-/// - 4-second Lock-Screen Countdown with `silence.wav` background keep-alive active before locking
-/// - Video-style Timeline Scrubber, Prev/Next Turn Jump, Tap-Any-Step Jump
-/// - Stress Tests: Red-Light Pause, Saigon Alley GPS Jitter (±12–22m), Tunnel GPS Blackout (3s), Off-Route 75m, Wrong-Way 180°
+/// - Unified straightaway speed (`1x / 2x / 4x / 8x`, default `4x`)
+/// - Automatic Corner Braking (`<= 160m` before turns -> smooth `1x` + 3.8s/4.6s Band read pacing)
+/// - Instant Post-Turn Snap-Back (`~15m` past corner -> launches right back to chosen `2x/4x/8x` on `> 220m` straights)
+/// - Toggleable Auto Corner Brake (`isAutoCornerBrakeEnabled`) for non-stop fast-forward when desired
+/// - 4s Lock-Screen Countdown, Video Timeline Scrubber, Prev/Next/Tap-Step Jump, GPS Jitter, Tunnel Blackout, Off-Route & Wrong-Way
 @MainActor
 final class RouteSimulatorService: ObservableObject {
     @Published private(set) var isRunning: Bool = false
-    @Published var speedMode: SimulatorSpeedMode = .auto
+    @Published var speedMode: SimulatorSpeedMode = .x4
+    @Published var isAutoCornerBrakeEnabled: Bool = true
     @Published var isPausedRedLight: Bool = false
     @Published var isGPSJitterEnabled: Bool = false
     @Published private(set) var isSlowingForCorner: Bool = false
     @Published private(set) var isAlertReadPacing: Bool = false
     @Published private(set) var alertReadRemainingSeconds: Double = 0
-    @Published private(set) var alertReadTotalSeconds: Double = 4.5
-    @Published private(set) var activeEffectiveMultiplier: Int = 1
+    @Published private(set) var alertReadTotalSeconds: Double = 3.8
+    @Published private(set) var activeEffectiveMultiplier: Int = 4
     @Published private(set) var lockCountdownRemaining: Int = 0
     @Published private(set) var tunnelRemainingSeconds: Double = 0
     @Published private(set) var progressMeters: Double = 0
@@ -63,6 +71,7 @@ final class RouteSimulatorService: ObservableObject {
     private var pausedTickCounter: Int = 0
     private var jitterTickPhase: Double = 0
     private var alertReadWindowEnd: Date = .distantPast
+    private var lastBandAlertDate: Date = .distantPast
     private var lockCountdownEnd: Date = .distantPast
     private var tunnelEndDate: Date = .distantPast
     private var hasEmittedInitialFix: Bool = false
@@ -74,8 +83,9 @@ final class RouteSimulatorService: ObservableObject {
     /// Realistic Saigon motorbike cruise speed (~34 km/h on straightaways, ~29 km/h through turn zones).
     private let straightCruiseSpeedMps: Double = 9.5
     private let cornerApproachSpeedMps: Double = 8.0
-    private let cornerBrakeZoneMeters: Double = 280.0
-    private let postCornerCalmMeters: Double = 50.0
+    private let cornerBrakeZoneMeters: Double = 160.0
+    private let postCornerCalmMeters: Double = 15.0
+    private let minAlertGapSeconds: TimeInterval = 3.6
     private let tickIntervalSeconds: TimeInterval = 0.25
 
     /// `(coordinate, speedMps, bearingDegrees, horizontalAccuracy, timestamp)`
@@ -104,6 +114,7 @@ final class RouteSimulatorService: ObservableObject {
         self.isAlertReadPacing = false
         self.alertReadRemainingSeconds = 0
         self.alertReadWindowEnd = .distantPast
+        self.lastBandAlertDate = .distantPast
         self.tunnelEndDate = .distantPast
         self.tunnelRemainingSeconds = 0
         self.pausedTickCounter = 0
@@ -146,15 +157,32 @@ final class RouteSimulatorService: ObservableObject {
     }
 
     /// Called by `NavigationViewModel` whenever an ANCS alert is fired during simulation.
-    /// Turn/arrival alerts gently pace for 4.5s (5.2s for double-pulse) so consecutive Band cards NEVER collide.
-    /// Straight-road heartbeats on open straights do NOT brake the 6x-8x Auto-Tua cruise!
-    func notifyBandAlertDelivered(doublePulse: Bool, isStraightHeartbeat: Bool) {
+    /// - Turn alerts (`<= 160m` prepare/countdown/imminent/arrived): pace `3.8s` (`4.6s` for double-pulse) so cards NEVER overlap.
+    /// - Post-turn confirmation (`↑ THẲNG`): if the new straight is `> 220m`, does NOT stall — snaps straight back to `2x/4x/8x`!
+    /// - Straight heartbeats on open straights: NEVER stall.
+    func notifyBandAlertDelivered(
+        doublePulse: Bool,
+        isStraightHeartbeat: Bool,
+        isPostTurnConfirm: Bool = false
+    ) {
         guard isRunning else { return }
+        let now = Date()
+        lastBandAlertDate = now
+
+        guard isAutoCornerBrakeEnabled && speedMode != .x1 else { return }
         if isStraightHeartbeat && !isSlowingForCorner {
             return
         }
-        let readSeconds: TimeInterval = doublePulse ? 5.2 : 4.5
-        let targetEnd = Date().addingTimeInterval(readSeconds)
+        if isPostTurnConfirm {
+            let (distToNext, _) = cornerProximity(at: traversedMeters)
+            if distToNext > 220.0 {
+                // Spacious new street -> immediately let bike surge back to chosen 2x/4x/8x!
+                return
+            }
+        }
+
+        let readSeconds: TimeInterval = doublePulse ? 4.6 : 3.8
+        let targetEnd = now.addingTimeInterval(readSeconds)
         if targetEnd > alertReadWindowEnd {
             alertReadWindowEnd = targetEnd
             alertReadTotalSeconds = readSeconds
@@ -202,6 +230,21 @@ final class RouteSimulatorService: ObservableObject {
 
     func cycleSpeedMode() {
         speedMode = speedMode.next
+        isPausedRedLight = false
+        if speedMode == .x1 || !isAutoCornerBrakeEnabled || !isSlowingForCorner {
+            skipAlertReadPacing()
+        }
+        if speedMode == .x1 || !isAutoCornerBrakeEnabled {
+            isSlowingForCorner = false
+        }
+    }
+
+    func toggleAutoCornerBrake() {
+        isAutoCornerBrakeEnabled.toggle()
+        if !isAutoCornerBrakeEnabled {
+            isSlowingForCorner = false
+            skipAlertReadPacing()
+        }
     }
 
     func toggleRedLightPause() {
@@ -429,72 +472,73 @@ final class RouteSimulatorService: ObservableObject {
             return
         }
 
-        // 5. Smart Auto-Cruise (6x-8x straights) + Anti-Overshoot Corner Brake (1x <= 280m) + 4.5s Read Pacing
-        let (distToNextCorner, distSincePrevCorner) = cornerProximity(at: traversedMeters)
-        let nearCorner = (distToNextCorner <= cornerBrakeZoneMeters) || (distSincePrevCorner <= postCornerCalmMeters)
-        let inAlertReadWindow = now < alertReadWindowEnd
-
-        if isSlowingForCorner != nearCorner {
-            isSlowingForCorner = nearCorner
-        }
-        if inAlertReadWindow {
-            isAlertReadPacing = true
-            alertReadRemainingSeconds = max(0, alertReadWindowEnd.timeIntervalSince(now))
-        } else if isAlertReadPacing {
-            isAlertReadPacing = false
-            alertReadRemainingSeconds = 0
-        }
-
+        // 5. Unified 1x/2x/4x/8x Speed Controller with Automatic <= 160m Corner Brake & Instant Post-Turn Snap-Back
         let effectiveReportedSpeed: Double
         let metersAdvanceThisTick: Double
+        let chosenMult = speedMode.multiplier
 
-        if inAlertReadWindow {
-            // Gentle glide while Band vibrates & rider reads card — never rushes across a corner into the next card!
-            let gentleSpeed: Double
-            if distToNextCorner <= 16.0 {
-                gentleSpeed = 0.8
-            } else if distToNextCorner <= 40.0 {
-                gentleSpeed = 2.0
-            } else {
-                gentleSpeed = 3.6
+        if isAutoCornerBrakeEnabled && speedMode != .x1 {
+            let (distToNextCorner, distSincePrevCorner) = cornerProximity(at: traversedMeters)
+            let sinceLastAlert = now.timeIntervalSince(lastBandAlertDate)
+            let guardCornerApproachGap = (distToNextCorner <= cornerBrakeZoneMeters + 18.0) && (sinceLastAlert < minAlertGapSeconds)
+            let nearCorner = (distToNextCorner <= cornerBrakeZoneMeters) ||
+                (distSincePrevCorner <= postCornerCalmMeters) ||
+                guardCornerApproachGap
+            let inAlertReadWindow = now < alertReadWindowEnd
+
+            if isSlowingForCorner != nearCorner {
+                isSlowingForCorner = nearCorner
             }
-            effectiveReportedSpeed = cornerApproachSpeedMps
-            metersAdvanceThisTick = gentleSpeed * tickIntervalSeconds
-            activeEffectiveMultiplier = 1
-        } else if nearCorner || speedMode == .x1 {
-            // True 1x motorbike speed through every turn zone (<= 280m)
-            effectiveReportedSpeed = cornerApproachSpeedMps
-            metersAdvanceThisTick = cornerApproachSpeedMps * tickIntervalSeconds
-            activeEffectiveMultiplier = 1
+            if inAlertReadWindow {
+                isAlertReadPacing = true
+                alertReadRemainingSeconds = max(0, alertReadWindowEnd.timeIntervalSince(now))
+            } else if isAlertReadPacing {
+                isAlertReadPacing = false
+                alertReadRemainingSeconds = 0
+            }
+
+            if inAlertReadWindow {
+                let gentleSpeed: Double
+                if distToNextCorner <= 16.0 {
+                    gentleSpeed = 0.8
+                } else if distToNextCorner <= 40.0 {
+                    gentleSpeed = 2.2
+                } else {
+                    gentleSpeed = 4.0
+                }
+                effectiveReportedSpeed = cornerApproachSpeedMps
+                metersAdvanceThisTick = gentleSpeed * tickIntervalSeconds
+                activeEffectiveMultiplier = 1
+            } else if nearCorner {
+                // Smooth realistic 1x speed inside <= 160m corner zone so 150m -> 120m -> 50m fire cleanly
+                effectiveReportedSpeed = cornerApproachSpeedMps
+                metersAdvanceThisTick = cornerApproachSpeedMps * tickIntervalSeconds
+                activeEffectiveMultiplier = 1
+            } else {
+                // Straightaway (or immediately after turning onto >15m past corner): full chosen 2x/4x/8x speed!
+                let rawAdvance = straightCruiseSpeedMps * tickIntervalSeconds * chosenMult
+                let safeAdvance: Double
+                if distToNextCorner > cornerBrakeZoneMeters &&
+                    (distToNextCorner - rawAdvance) < (cornerBrakeZoneMeters - 6.0) {
+                    // Anti-overshoot clamp right onto the ~156m braking gate so 150m prepare never skips!
+                    safeAdvance = max(2.0, distToNextCorner - (cornerBrakeZoneMeters - 4.0))
+                } else {
+                    safeAdvance = rawAdvance
+                }
+                effectiveReportedSpeed = straightCruiseSpeedMps
+                metersAdvanceThisTick = safeAdvance
+                activeEffectiveMultiplier = Int(chosenMult)
+            }
         } else {
-            // Open straightaway: fly fast at Auto (6x-8x) or chosen multiplier, with anti-overshoot corner gate!
-            let straightMult: Double
-            switch speedMode {
-            case .auto:
-                straightMult = distToNextCorner > 650.0 ? 8.0 : 6.0
-            case .x1:
-                straightMult = 1.0
-            case .x2:
-                straightMult = 2.0
-            case .x4:
-                straightMult = 4.0
-            case .x8:
-                straightMult = 8.0
+            // Pure manual speed (`1x` or Auto Corner Brake toggled OFF in 🧪)
+            if isSlowingForCorner { isSlowingForCorner = false }
+            if isAlertReadPacing {
+                isAlertReadPacing = false
+                alertReadRemainingSeconds = 0
             }
-
-            let rawAdvance = straightCruiseSpeedMps * tickIntervalSeconds * straightMult
-            let safeAdvance: Double
-            if distToNextCorner > cornerBrakeZoneMeters &&
-                (distToNextCorner - rawAdvance) < (cornerBrakeZoneMeters - 10.0) {
-                // Clamp right onto the braking gate (~272m before corner) so 250m/120m/50m are NEVER skipped!
-                safeAdvance = max(2.0, distToNextCorner - (cornerBrakeZoneMeters - 8.0))
-            } else {
-                safeAdvance = rawAdvance
-            }
-
             effectiveReportedSpeed = straightCruiseSpeedMps
-            metersAdvanceThisTick = safeAdvance
-            activeEffectiveMultiplier = Int(straightMult)
+            metersAdvanceThisTick = straightCruiseSpeedMps * tickIntervalSeconds * chosenMult
+            activeEffectiveMultiplier = Int(chosenMult)
         }
 
         traversedMeters += metersAdvanceThisTick

@@ -138,6 +138,7 @@ final class NavigationViewModel: ObservableObject {
     private var lastLockScreenUpdateDate: Date = .distantPast
     private var lastTelemetryLogDate: Date = .distantPast
     private var clipboardHintDismissedChangeCount: Int = -1
+    private var lastNonOffVoiceMode: VoiceMode = .headphonesOnly
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -178,6 +179,28 @@ final class NavigationViewModel: ObservableObject {
 
     func toggleAppearanceQuick(currentScheme: ColorScheme) {
         settings.appearance = (currentScheme == .light) ? .dark : .light
+    }
+
+    func setMapStyle(_ style: MapDisplayStyle) {
+        guard settings.mapStyle != style else { return }
+        settings.mapStyle = style
+    }
+
+    func toggleLiveTraffic() {
+        settings.showLiveTraffic.toggle()
+        showToast(settings.showLiveTraffic ? "Đã BẬT hiển thị kẹt xe trực tiếp" : "Đã TẮT hiển thị kẹt xe")
+    }
+
+    func toggleQuickVoiceMute() {
+        if settings.voiceMode == .off {
+            settings.voiceMode = lastNonOffVoiceMode
+            showToast("Đã bật giọng nói (\(settings.voiceMode.displayName))")
+        } else {
+            lastNonOffVoiceMode = settings.voiceMode
+            settings.voiceMode = .off
+            voiceCoach.stopSpeaking()
+            showToast("Đã tắt giọng nói")
+        }
     }
 
     var selectedCandidateRoute: NavigationRoute? {
@@ -576,7 +599,7 @@ final class NavigationViewModel: ObservableObject {
             if countdown > 0 {
                 showToast("Khóa màn hình iPhone ngay! Bắt đầu sau \(countdown) giây…")
             } else {
-                showToast("Chạy thử \(simulator.speedMode.shortLabel) — đường thẳng vọt nhanh, vào cua tự phanh 1x!")
+                showToast("Chạy thử \(simulator.speedMode.shortLabel) — vào cua <=160m tự phanh 1x, quẹo xong tự vọt lại!")
             }
             simulator.start(
                 route: route,
@@ -681,11 +704,24 @@ final class NavigationViewModel: ObservableObject {
 
     func cycleSimulatorSpeed() {
         simulator.cycleSpeedMode()
-        let label = simulator.speedMode == .auto
-            ? "Auto Tua (thẳng 6x–8x, cua tự 1x)"
-            : "Tốc độ \(simulator.speedMode.shortLabel)"
-        showToast(label)
-        recordTelemetry("SIM mode -> \(simulator.speedMode.shortLabel)")
+        let tag = simulator.speedMode.shortLabel
+        if simulator.speedMode != .x1 && simulator.isAutoCornerBrakeEnabled && simulator.isSlowingForCorner {
+            showToast("Tốc độ đường thẳng: \(tag) (hết cua này tự vọt lại \(tag)!)")
+        } else if simulator.speedMode != .x1 && simulator.isAutoCornerBrakeEnabled {
+            showToast("Tốc độ \(tag) (tự phanh 1x khi <= 160m trước cua)")
+        } else {
+            showToast("Tốc độ \(tag)")
+        }
+        recordTelemetry("SIM mode -> \(tag)")
+    }
+
+    func toggleSimulatorAutoCornerBrake() {
+        simulator.toggleAutoCornerBrake()
+        let msg = simulator.isAutoCornerBrakeEnabled
+            ? "Đã BẬT tự phanh 1x khi vào cua <= 160m"
+            : "Đã TẮT phanh cua — chạy xuyên suốt \(simulator.speedMode.shortLabel)"
+        showToast(msg)
+        recordTelemetry("SIM corner-brake -> \(simulator.isAutoCornerBrakeEnabled ? "ON" : "OFF")")
     }
 
     func toggleSimulatorRedLight() {
@@ -1124,25 +1160,30 @@ final class NavigationViewModel: ObservableObject {
 
     private func handleEngineEvent(_ event: NavigationEvent, route: NavigationRoute) {
         let payload = BandNotificationFormatter.format(event: event, settings: settings)
-        let (eventLabel, isStraightHeartbeat): (String, Bool) = {
+        let (eventLabel, isStraightHeartbeat, isPostTurnConfirm): (String, Bool, Bool) = {
             switch event {
-            case .started: return ("BẮT ĐẦU", false)
-            case .postTurnConfirmed: return ("SAU CUA", false)
-            case .prepare: return ("CHUẨN BỊ", false)
-            case .countdownUpdate: return ("ĐẾM NGƯỢC", false)
-            case .imminent: return ("SÁT CUA", false)
-            case .straightHeartbeat: return ("ĐƯỜNG THẲNG", true)
-            case .rerouteRequested: return ("LỆCH ĐƯỜNG", false)
-            case .gpsLost: return ("MẤT GPS", false)
-            case .arrived: return ("TỚI NƠI", false)
-            case .idleAutoStopped: return ("TỰ DỪNG", false)
+            case .started: return ("BẮT ĐẦU", false, false)
+            case .postTurnConfirmed: return ("SAU CUA", false, true)
+            case .prepare: return ("CHUẨN BỊ", false, false)
+            case .countdownUpdate: return ("ĐẾM NGƯỢC", false, false)
+            case .imminent: return ("SÁT CUA", false, false)
+            case .straightHeartbeat: return ("ĐƯỜNG THẲNG", true, false)
+            case .rerouteRequested: return ("LỆCH ĐƯỜNG", false, false)
+            case .gpsLost: return ("MẤT GPS", false, false)
+            case .arrived: return ("TỚI NƠI", false, false)
+            case .idleAutoStopped: return ("TỰ DỪNG", false, false)
             }
         }()
 
         if case .arrived = event {
             liveCoordinate = route.destinationCoordinate
         }
-        deliverToBandAndVoice(payload, eventLabel: eventLabel, isStraightHeartbeat: isStraightHeartbeat)
+        deliverToBandAndVoice(
+            payload,
+            eventLabel: eventLabel,
+            isStraightHeartbeat: isStraightHeartbeat,
+            isPostTurnConfirm: isPostTurnConfirm
+        )
 
         switch event {
         case .rerouteRequested(let fromCoord):
@@ -1203,7 +1244,8 @@ final class NavigationViewModel: ObservableObject {
     private func deliverToBandAndVoice(
         _ payload: BandAlertPayload,
         eventLabel: String = "THẺ BAND",
-        isStraightHeartbeat: Bool = false
+        isStraightHeartbeat: Bool = false,
+        isPostTurnConfirm: Bool = false
     ) {
         let now = Date()
         let delta = bandAlertHistory.last.map { now.timeIntervalSince($0.timestamp) }
@@ -1226,7 +1268,8 @@ final class NavigationViewModel: ObservableObject {
         if isSimulating4x {
             simulator.notifyBandAlertDelivered(
                 doublePulse: payload.doublePulse,
-                isStraightHeartbeat: isStraightHeartbeat
+                isStraightHeartbeat: isStraightHeartbeat,
+                isPostTurnConfirm: isPostTurnConfirm
             )
         }
         notifier.send(payload, replacePrevious: settings.singleCardOnBand)
