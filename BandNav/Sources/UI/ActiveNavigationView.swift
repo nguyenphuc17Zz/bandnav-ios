@@ -236,7 +236,17 @@ struct ActiveNavigationView: View {
                         .frame(width: 7, height: 7)
                     Text(
                         viewModel.isSimulating4x
-                            ? (viewModel.simulator.isPausedRedLight ? "ĐÈN ĐỎ • 0 KM/H" : "CHẠY THỬ 3D • \(Int(viewModel.simulator.speedMultiplier))x")
+                            ? (
+                                viewModel.simulator.isPausedRedLight
+                                    ? "ĐÈN ĐỎ • 0 KM/H"
+                                    : (
+                                        viewModel.simulator.isAlertReadPacing
+                                            ? "CHẠY THỬ • ĐỌC THẺ BAND"
+                                            : (viewModel.simulator.isSlowingForCorner
+                                                ? "CHẠY THỬ • CHẬM QUA CUA (1x)"
+                                                : "CHẠY THỬ 3D • \(Int(viewModel.simulator.speedMultiplier))x")
+                                    )
+                            )
                             : (viewModel.isRerouting ? "ĐANG TÍNH LẠI ĐƯỜNG…" : "ĐANG DẪN ĐƯỜNG")
                     )
                     .font(.system(size: 10, weight: .heavy))
@@ -558,7 +568,10 @@ struct ActiveNavigationView: View {
 
     private func simulatorLabBar(palette p: D3Palette) -> some View {
         let isRedLight = viewModel.simulator.isPausedRedLight
-        let speedLabel = "\(Int(viewModel.simulator.speedMultiplier))x"
+        let mult = Int(viewModel.simulator.speedMultiplier)
+        let speedLabel = (viewModel.simulator.isSlowingForCorner && mult > 1)
+            ? "\(mult)x→1x"
+            : "\(mult)x"
 
         return ScrollView(.horizontal) {
             HStack(spacing: 7) {

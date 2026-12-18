@@ -962,6 +962,9 @@ final class NavigationViewModel: ObservableObject {
     private func deliverToBandAndVoice(_ payload: BandAlertPayload) {
         lastBandPayload = payload
         bandPulseTick += 1
+        if isSimulating4x {
+            simulator.notifyBandAlertDelivered(doublePulse: payload.doublePulse)
+        }
         notifier.send(payload, replacePrevious: settings.singleCardOnBand)
         voiceCoach.speak(
             payload.speechText,
