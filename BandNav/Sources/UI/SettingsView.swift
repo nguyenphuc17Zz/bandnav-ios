@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showTelemetrySheet: Bool = false
+    @State private var showBandHistorySheet: Bool = false
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
@@ -149,10 +150,40 @@ struct SettingsView: View {
                 Section {
                     Button {
                         D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: false)
+                    } label: {
+                        Label("Random đường thật quanh bạn (Auto Tua)", systemImage: "die.face.5.fill")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(p.signal)
+                    }
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: true)
+                    } label: {
+                        Label("Random quanh bạn • Đếm 4s khóa máy", systemImage: "lock.fill")
+                            .foregroundStyle(p.signal)
+                    }
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .hcmcComplex, lockScreenCountdown: false)
+                    } label: {
+                        Label("Random giao lộ & vòng xuyến TP.HCM", systemImage: "building.2.fill")
+                    }
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .offlineStress, lockScreenCountdown: false)
+                    } label: {
+                        Label("Tuyến Stress-Test 5 thế khó (Offline)", systemImage: "bolt.shield.fill")
+                    }
+
+                    Button {
+                        D3Haptics.medium()
                         viewModel.triggerSingleCardSequenceTest()
                     } label: {
                         Label("Test chuỗi 3 nhịp 1 thẻ duy nhất (3s→6s→9s)", systemImage: "bolt.horizontal.circle.fill")
-                            .fontWeight(.semibold)
                     }
 
                     Button {
@@ -178,6 +209,19 @@ struct SettingsView: View {
 
                     Button {
                         D3Haptics.light()
+                        showBandHistorySheet = true
+                    } label: {
+                        HStack {
+                            Label("Lịch sử thẻ Band (đo khoảng cách giây)", systemImage: "list.bullet.rectangle.portrait")
+                            Spacer()
+                            Text("\(viewModel.bandAlertHistory.count) thẻ")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Button {
+                        D3Haptics.light()
                         showTelemetrySheet = true
                     } label: {
                         HStack {
@@ -191,7 +235,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Phòng Test trên cổ tay")
                 } footer: {
-                    Text("Bấm nút test xong hãy khóa màn hình iPhone ngay trong 3 giây để kiểm chứng rung & tự thay thẻ ANCS trên Band 11 Pro.")
+                    Text("Mọi tuyến Random & Stress-Test đều dùng Apple MapKit miễn phí (0 tốn quota Google). Chọn bản \"Đếm 4s khóa máy\" để kịp khóa iPhone bỏ túi trước thẻ đầu tiên.")
                 }
 
                 // 5. Voice & App Experience
@@ -227,7 +271,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Checklist bắt buộc để Band 11 Pro luôn rung")
                 } footer: {
-                    Text("BandNav v1.2.2 • Viterbi 3D Cockpit & Test Lab cho Huawei Band 11 Pro")
+                    Text("BandNav v1.3.0 • Pro Test Lab, Auto-Tua & Viterbi 3D")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
@@ -246,6 +290,10 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showTelemetrySheet) {
                 telemetryLogSheet(palette: p)
+                    .preferredColorScheme(viewModel.preferredColorScheme)
+            }
+            .sheet(isPresented: $showBandHistorySheet) {
+                BandAlertTimelineSheet(viewModel: viewModel)
                     .preferredColorScheme(viewModel.preferredColorScheme)
             }
             .overlay(alignment: .bottom) {

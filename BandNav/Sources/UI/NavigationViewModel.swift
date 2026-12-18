@@ -14,6 +14,56 @@ struct ArrivalSummary: Equatable, Sendable {
     let wasIdleAutoStop: Bool
 }
 
+struct BandAlertRecord: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let timestamp: Date
+    let eventLabel: String
+    let title: String
+    let body: String
+    let doublePulse: Bool
+    let replacedPrevious: Bool
+    let deltaSeconds: TimeInterval?
+
+    init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        eventLabel: String,
+        title: String,
+        body: String,
+        doublePulse: Bool,
+        replacedPrevious: Bool,
+        deltaSeconds: TimeInterval?
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.eventLabel = eventLabel
+        self.title = title
+        self.body = body
+        self.doublePulse = doublePulse
+        self.replacedPrevious = replacedPrevious
+        self.deltaSeconds = deltaSeconds
+    }
+
+    var isTooCloseWarning: Bool {
+        guard let delta = deltaSeconds else { return false }
+        return delta < 3.5
+    }
+}
+
+enum RandomTestMode: String, Equatable, Sendable {
+    case aroundMe
+    case hcmcComplex
+    case offlineStress
+
+    var label: String {
+        switch self {
+        case .aroundMe: return "Random quanh bạn"
+        case .hcmcComplex: return "Random TP.HCM"
+        case .offlineStress: return "Stress-Test 5 thế khó"
+        }
+    }
+}
+
 @MainActor
 final class NavigationViewModel: ObservableObject {
 
@@ -55,10 +105,13 @@ final class NavigationViewModel: ObservableObject {
     @Published private(set) var liveHeading: Double = 0
     @Published private(set) var bandPulseTick: Int = 0
     @Published private(set) var lastBandPayload: BandAlertPayload?
+    @Published private(set) var bandAlertHistory: [BandAlertRecord] = []
     @Published private(set) var arrivalSummary: ArrivalSummary?
     @Published private(set) var telemetryLog: [String] = []
     @Published private(set) var isSimulating4x: Bool = false
     @Published private(set) var isRerouting: Bool = false
+    @Published private(set) var isLoadingRandomTest: Bool = false
+    @Published private(set) var lastRandomTestMode: RandomTestMode = .aroundMe
 
     @Published var showSettings: Bool = false
     @Published var showAddPlaceSheet: Bool = false
@@ -130,6 +183,14 @@ final class NavigationViewModel: ObservableObject {
     var selectedCandidateRoute: NavigationRoute? {
         guard candidateRoutes.indices.contains(selectedRouteIndex) else { return candidateRoutes.first }
         return candidateRoutes[selectedRouteIndex]
+    }
+
+    var minAlertSpacingSeconds: Double? {
+        bandAlertHistory.compactMap(\.deltaSeconds).min()
+    }
+
+    var alertCollisionCount: Int {
+        bandAlertHistory.filter(\.isTooCloseWarning).count
     }
 
     // MARK: - Lifecycle & Incoming URL (bandnav://)
@@ -461,28 +522,36 @@ final class NavigationViewModel: ObservableObject {
 
     // MARK: - Active Navigation Lifecycle
 
-    func startSelectedRoute(simulate4x: Bool) {
+    func startSelectedRoute(simulate4x: Bool, lockScreenCountdown: Bool = false) {
         guard let route = selectedCandidateRoute else { return }
-        startNavigation(route: route, simulate4x: simulate4x)
+        startNavigation(route: route, simulate4x: simulate4x, lockScreenCountdown: lockScreenCountdown)
     }
 
-    func startNavigation(route: NavigationRoute, simulate4x: Bool) {
+    func startNavigation(
+        route: NavigationRoute,
+        simulate4x: Bool,
+        lockScreenCountdown: Bool = false
+    ) {
         stopNavigation(clearAlerts: true, returnToHome: false)
 
         Task {
             _ = await notifier.requestAuthorization()
         }
 
-        recentDestinations = store.recordRecent(
-            name: route.destinationName,
-            address: route.destinationAddress ?? "",
-            coordinate: route.destinationCoordinate
-        )
+        if !simulate4x {
+            recentDestinations = store.recordRecent(
+                name: route.destinationName,
+                address: route.destinationAddress ?? "",
+                coordinate: route.destinationCoordinate
+            )
+        }
 
         let navEngine = TurnByTurnEngine(route: route, settings: settings)
         self.engine = navEngine
         self.activeRoute = route
         self.arrivalSummary = nil
+        self.bandAlertHistory = []
+        self.lastBandPayload = nil
         self.navigationStartDate = Date()
         self.isSimulating4x = simulate4x
         let initialSnap = navEngine.startSnapshot()
@@ -503,9 +572,17 @@ final class NavigationViewModel: ObservableObject {
         }
 
         if simulate4x {
-            let speedTag = "\(Int(simulator.speedMultiplier))x"
-            showToast("Đang chạy thử \(speedTag) — khóa màn hình iPhone vẫn chạy nền & rung đều trên Band!")
-            simulator.start(route: route, remoteControlActive: settings.bandRemoteControlEnabled)
+            let countdown = lockScreenCountdown ? 4 : 0
+            if countdown > 0 {
+                showToast("Khóa màn hình iPhone ngay! Bắt đầu sau \(countdown) giây…")
+            } else {
+                showToast("Chạy thử \(simulator.speedMode.shortLabel) — đường thẳng vọt nhanh, vào cua tự phanh 1x!")
+            }
+            simulator.start(
+                route: route,
+                remoteControlActive: settings.bandRemoteControlEnabled,
+                lockCountdownSeconds: countdown
+            )
         } else {
             locationService.startNavigationTracking()
             startGPSWatchdog()
@@ -514,13 +591,101 @@ final class NavigationViewModel: ObservableObject {
         updateIdleTimer()
     }
 
+    /// 1-tap Random / Stress-Test Route launcher (ALWAYS uses free Apple MapKit — zero Google API quota!).
+    func startRandomTest(mode: RandomTestMode, lockScreenCountdown: Bool = false) {
+        guard !isLoadingRandomTest else { return }
+        lastRandomTestMode = mode
+        showSettings = false
+
+        if mode == .offlineStress {
+            let stressRoute = SampleTestRouteBuilder.buildSaigonStressRoute()
+            startNavigation(route: stressRoute, simulate4x: true, lockScreenCountdown: lockScreenCountdown)
+            return
+        }
+
+        isLoadingRandomTest = true
+        Task {
+            defer { isLoadingRandomTest = false }
+            let route: NavigationRoute
+
+            switch mode {
+            case .aroundMe:
+                if let origin = await locationService.acquireQuickFix(timeoutSeconds: 2.5) {
+                    if let realRoute = await computeRandomAppleRoute(near: origin) {
+                        route = realRoute
+                    } else {
+                        route = SampleTestRouteBuilder.buildRandomOfflineRoute(anchor: origin)
+                    }
+                } else {
+                    route = SampleTestRouteBuilder.buildRandomOfflineRoute()
+                }
+
+            case .hcmcComplex:
+                if let hcmcRoute = await computeRandomHCMCComplexRoute() {
+                    route = hcmcRoute
+                } else {
+                    route = SampleTestRouteBuilder.buildRandomOfflineRoute()
+                }
+
+            case .offlineStress:
+                route = SampleTestRouteBuilder.buildSaigonStressRoute()
+            }
+
+            startNavigation(route: route, simulate4x: true, lockScreenCountdown: lockScreenCountdown)
+        }
+    }
+
+    func rerollRandomTest() {
+        let nextMode: RandomTestMode = (lastRandomTestMode == .offlineStress) ? .hcmcComplex : lastRandomTestMode
+        startRandomTest(mode: nextMode, lockScreenCountdown: false)
+    }
+
+    private func computeRandomAppleRoute(near origin: Coordinate) async -> NavigationRoute? {
+        for _ in 0..<3 {
+            let targetCoord = SampleTestRouteBuilder.randomCoordinate(near: origin, minMeters: 1300.0, maxMeters: 2900.0)
+            let dest = ResolvedDestination(
+                name: "Điểm Random quanh bạn",
+                address: "Tuyến test ngẫu nhiên (Apple MapKit)",
+                coordinate: targetCoord,
+                source: .manualMapPin
+            )
+            if let r = try? await routingService.computeFreeAppleRoute(from: origin, to: dest, settings: settings),
+               r.steps.count >= 2 && r.distanceMeters >= 650.0 {
+                return r
+            }
+        }
+        return nil
+    }
+
+    private func computeRandomHCMCComplexRoute() async -> NavigationRoute? {
+        for _ in 0..<3 {
+            let pair = SampleTestRouteBuilder.randomHCMCComplexPair()
+            let dest = ResolvedDestination(
+                name: pair.destination.name,
+                address: pair.destination.address,
+                coordinate: pair.destination.coordinate,
+                source: .manualMapPin
+            )
+            if let r = try? await routingService.computeFreeAppleRoute(
+                from: pair.origin.coordinate,
+                to: dest,
+                settings: settings
+            ), r.steps.count >= 2 {
+                return r
+            }
+        }
+        return nil
+    }
+
     // MARK: - Interactive Simulator Lab Actions
 
     func cycleSimulatorSpeed() {
-        simulator.cycleSpeedMultiplier()
-        let speedTag = "\(Int(simulator.speedMultiplier))x"
-        showToast("Tốc độ chạy thử: \(speedTag)")
-        recordTelemetry("SIM speed -> \(speedTag)")
+        simulator.cycleSpeedMode()
+        let label = simulator.speedMode == .auto
+            ? "Auto Tua (thẳng 6x–8x, cua tự 1x)"
+            : "Tốc độ \(simulator.speedMode.shortLabel)"
+        showToast(label)
+        recordTelemetry("SIM mode -> \(simulator.speedMode.shortLabel)")
     }
 
     func toggleSimulatorRedLight() {
@@ -532,11 +697,60 @@ final class NavigationViewModel: ObservableObject {
         recordTelemetry(simulator.isPausedRedLight ? "SIM red-light pause" : "SIM resume")
     }
 
+    func toggleSimulatorGPSJitter() {
+        simulator.toggleGPSJitter()
+        let msg = simulator.isGPSJitterEnabled
+            ? "Đã BẬT nhiễu GPS hẻm sâu (±12–22m) — chấm vàng là GPS gốc!"
+            : "Đã TẮT nhiễu GPS"
+        showToast(msg)
+        recordTelemetry("SIM GPS jitter -> \(simulator.isGPSJitterEnabled ? "ON" : "OFF")")
+    }
+
+    func simulatorInjectTunnelBlackout() {
+        simulator.injectTunnelBlackout()
+        showToast("Giả lập chui hầm mất GPS 3 giây → kiểm tra thẻ MẤT GPS!")
+        recordTelemetry("SIM inject TUNNEL GPS BLACKOUT")
+    }
+
+    func skipSimulatorAlertReadPacing() {
+        simulator.skipAlertReadPacing()
+    }
+
+    func cancelLockCountdownAndStartNow() {
+        simulator.cancelLockCountdownAndStartNow()
+    }
+
+    func scrubSimulator(toFraction fraction: Double) {
+        let target = simulator.scrub(toFraction: fraction)
+        engine?.repositionForSimulation(toStepIndex: target.stepIndex, progressMeters: target.meters, now: Date())
+        simulator.emitCurrentSeekFix()
+        recordTelemetry("SIM scrub -> \(Int(target.meters))m (S#\(target.stepIndex + 1))")
+    }
+
+    func simulatorJumpToPreviousTurn() {
+        let curIdx = activeSnapshot?.currentStepIndex ?? 0
+        let target = simulator.jumpToPreviousTurn(currentStepIndex: curIdx)
+        engine?.repositionForSimulation(toStepIndex: target.stepIndex, progressMeters: target.meters, now: Date())
+        simulator.emitCurrentSeekFix()
+        showToast("Đã tua lại trước khúc cua (Bước \(target.stepIndex + 1))")
+        recordTelemetry("SIM jump PREV -> S#\(target.stepIndex + 1) @ \(Int(target.meters))m")
+    }
+
     func simulatorJumpToNextTurn() {
         let curIdx = activeSnapshot?.currentStepIndex ?? 0
-        simulator.jumpToNextTurn(currentStepIndex: curIdx)
+        let target = simulator.jumpToNextTurn(currentStepIndex: curIdx)
+        engine?.repositionForSimulation(toStepIndex: target.stepIndex, progressMeters: target.meters, now: Date())
+        simulator.emitCurrentSeekFix()
         showToast("Đã nhảy tới gần khúc cua kế tiếp")
-        recordTelemetry("SIM jump -> next turn from S#\(curIdx)")
+        recordTelemetry("SIM jump NEXT -> S#\(target.stepIndex + 1) @ \(Int(target.meters))m")
+    }
+
+    func simulatorJumpToTurnStep(_ tappedStepIndex: Int) {
+        let target = simulator.jumpToTurnStep(tappedStepIndex)
+        engine?.repositionForSimulation(toStepIndex: target.stepIndex, progressMeters: target.meters, now: Date())
+        simulator.emitCurrentSeekFix()
+        showToast("Đã nhảy tới trước bước #\(tappedStepIndex + 1)")
+        recordTelemetry("SIM jump STEP #\(tappedStepIndex + 1) -> S#\(target.stepIndex + 1) @ \(Int(target.meters))m")
     }
 
     func simulatorInjectOffRoute() {
@@ -581,7 +795,7 @@ final class NavigationViewModel: ObservableObject {
     func resendCurrentAlertToBand() {
         guard let snap = activeSnapshot else { return }
         let payload = BandNotificationFormatter.formatOnDemand(snapshot: snap, settings: settings)
-        deliverToBandAndVoice(payload)
+        deliverToBandAndVoice(payload, eventLabel: "BẮN LẠI", isStraightHeartbeat: false)
         showToast("Đã bắn lại chỉ đường lên Band 11 Pro")
     }
 
@@ -772,25 +986,34 @@ final class NavigationViewModel: ObservableObject {
             )
         }
 
-        simulator.onSimulatedFix = { [weak self] coord, speedMps, bearing, date in
+        simulator.onSimulatedFix = { [weak self] coord, speedMps, bearing, accuracy, date in
             guard let self, self.isSimulating4x else { return }
             self.feedEngine(
                 coordinate: coord,
                 speedMps: speedMps,
                 courseDegrees: bearing,
-                accuracy: 5.0,
+                accuracy: accuracy,
                 timestamp: date
             )
         }
 
+        simulator.onTunnelGPSLossTriggered = { [weak self] in
+            guard let self, let engine = self.engine, let route = self.activeRoute else { return }
+            if let event = engine.simulateTunnelGPSLoss(now: Date()) {
+                self.recordTelemetry("TUNNEL → GPS-LOST")
+                self.handleEngineEvent(event, route: route)
+            }
+        }
+
         simulator.onFinished = { [weak self] in
             guard let self, let route = self.activeRoute else { return }
+            self.liveCoordinate = route.destinationCoordinate
             if self.engine?.hasArrived == false && self.arrivalSummary == nil {
                 let arrivedPayload = BandNotificationFormatter.format(
                     event: .arrived(destinationName: route.destinationName, onRoad: route.steps.last?.roadName),
                     settings: self.settings
                 )
-                self.deliverToBandAndVoice(arrivedPayload)
+                self.deliverToBandAndVoice(arrivedPayload, eventLabel: "TỚI NƠI", isStraightHeartbeat: false)
             }
             self.completeNavigationWithArrival(route: route, wasIdleAutoStop: false)
         }
@@ -901,7 +1124,25 @@ final class NavigationViewModel: ObservableObject {
 
     private func handleEngineEvent(_ event: NavigationEvent, route: NavigationRoute) {
         let payload = BandNotificationFormatter.format(event: event, settings: settings)
-        deliverToBandAndVoice(payload)
+        let (eventLabel, isStraightHeartbeat): (String, Bool) = {
+            switch event {
+            case .started: return ("BẮT ĐẦU", false)
+            case .postTurnConfirmed: return ("SAU CUA", false)
+            case .prepare: return ("CHUẨN BỊ", false)
+            case .countdownUpdate: return ("ĐẾM NGƯỢC", false)
+            case .imminent: return ("SÁT CUA", false)
+            case .straightHeartbeat: return ("ĐƯỜNG THẲNG", true)
+            case .rerouteRequested: return ("LỆCH ĐƯỜNG", false)
+            case .gpsLost: return ("MẤT GPS", false)
+            case .arrived: return ("TỚI NƠI", false)
+            case .idleAutoStopped: return ("TỰ DỪNG", false)
+            }
+        }()
+
+        if case .arrived = event {
+            liveCoordinate = route.destinationCoordinate
+        }
+        deliverToBandAndVoice(payload, eventLabel: eventLabel, isStraightHeartbeat: isStraightHeartbeat)
 
         switch event {
         case .rerouteRequested(let fromCoord):
@@ -948,22 +1189,45 @@ final class NavigationViewModel: ObservableObject {
                     activeSnapshot = snap
                     if let snap {
                         let updatedPayload = BandNotificationFormatter.format(event: .started(snap), settings: settings)
-                        deliverToBandAndVoice(updatedPayload)
+                        deliverToBandAndVoice(updatedPayload, eventLabel: "TUYẾN MỚI", isStraightHeartbeat: false)
                     }
                 }
             } catch {
                 let errPayload = BandNotificationFormatter.formatRerouteNetworkError()
-                deliverToBandAndVoice(errPayload)
+                deliverToBandAndVoice(errPayload, eventLabel: "LỖI MẠNG", isStraightHeartbeat: false)
             }
             isRerouting = false
         }
     }
 
-    private func deliverToBandAndVoice(_ payload: BandAlertPayload) {
+    private func deliverToBandAndVoice(
+        _ payload: BandAlertPayload,
+        eventLabel: String = "THẺ BAND",
+        isStraightHeartbeat: Bool = false
+    ) {
+        let now = Date()
+        let delta = bandAlertHistory.last.map { now.timeIntervalSince($0.timestamp) }
+        let record = BandAlertRecord(
+            timestamp: now,
+            eventLabel: eventLabel,
+            title: payload.title,
+            body: payload.body,
+            doublePulse: payload.doublePulse,
+            replacedPrevious: settings.singleCardOnBand,
+            deltaSeconds: delta
+        )
+        bandAlertHistory.append(record)
+        if bandAlertHistory.count > 80 {
+            bandAlertHistory.removeFirst(bandAlertHistory.count - 80)
+        }
+
         lastBandPayload = payload
         bandPulseTick += 1
         if isSimulating4x {
-            simulator.notifyBandAlertDelivered(doublePulse: payload.doublePulse)
+            simulator.notifyBandAlertDelivered(
+                doublePulse: payload.doublePulse,
+                isStraightHeartbeat: isStraightHeartbeat
+            )
         }
         notifier.send(payload, replacePrevious: settings.singleCardOnBand)
         voiceCoach.speak(

@@ -55,6 +55,7 @@ struct RadarPulseMarker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let accent: Color
     var isNavigatingChevron: Bool = false
+    var headingDegrees: Double = 0
 
     @State private var pulseExpanded: Bool = false
 
@@ -77,6 +78,7 @@ struct RadarPulseMarker: View {
                     .font(.system(size: 15, weight: .black))
                     .foregroundStyle(accent)
                     .offset(y: -1)
+                    .rotationEffect(.degrees(headingDegrees))
             } else {
                 Circle()
                     .fill(accent)
@@ -252,6 +254,7 @@ struct TurnListSheet: View {
 
     let route: NavigationRoute
     let currentStepIndex: Int?
+    var onSelectStepForSimulation: ((Int) -> Void)? = nil
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
@@ -289,9 +292,34 @@ struct TurnListSheet: View {
 
                         // Turn-by-turn steps
                         VStack(spacing: 8) {
+                            if onSelectStepForSimulation != nil {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(p.amber)
+                                    Text("Chạm bất kỳ khúc cua nào để nhảy tới ngay trước cua đó")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(p.textSecondary)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 4)
+                            }
+
                             ForEach(Array(route.steps.enumerated()), id: \.element.id) { idx, step in
-                                turnStepRow(step: step, index: idx, palette: p)
+                                if let onSelect = onSelectStepForSimulation {
+                                    Button {
+                                        D3Haptics.medium()
+                                        dismiss()
+                                        onSelect(idx)
+                                    } label: {
+                                        turnStepRow(step: step, index: idx, palette: p, showJumpBadge: true)
+                                    }
+                                    .buttonStyle(D3TactileButtonStyle(pressedScale: 0.985))
                                     .id(idx)
+                                } else {
+                                    turnStepRow(step: step, index: idx, palette: p, showJumpBadge: false)
+                                        .id(idx)
+                                }
                             }
 
                             // Arrival destination footer row
@@ -356,7 +384,7 @@ struct TurnListSheet: View {
         }
     }
 
-    private func turnStepRow(step: RouteStep, index idx: Int, palette p: D3Palette) -> some View {
+    private func turnStepRow(step: RouteStep, index idx: Int, palette p: D3Palette, showJumpBadge: Bool) -> some View {
         let isCurrent = currentStepIndex == idx
         let isUpcomingNext = currentStepIndex.map { idx == $0 + 1 } ?? false
         let isPast = currentStepIndex.map { idx < $0 } ?? false
@@ -385,6 +413,7 @@ struct TurnListSheet: View {
                     .font(.system(size: 14, weight: isCurrent || isUpcomingNext ? .heavy : .bold))
                     .foregroundStyle(p.textPrimary)
                     .lineLimit(2)
+                    .multilineTextAlignment(.leading)
 
                 HStack(spacing: 6) {
                     Text(BandNotificationFormatter.formatDistanceShort(step.distanceMeters))
@@ -410,6 +439,17 @@ struct TurnListSheet: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Capsule().fill(p.signal))
+            } else if showJumpBadge {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 9, weight: .heavy))
+                    Text("Nhảy tới")
+                        .font(.system(size: 10, weight: .heavy))
+                }
+                .foregroundStyle(isUpcomingNext ? p.amber : p.signal)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(isUpcomingNext ? p.amberSubtle : p.signalSubtle))
             } else if isUpcomingNext {
                 Text("Sắp rẽ")
                     .font(.system(size: 10, weight: .heavy))
@@ -433,7 +473,7 @@ struct TurnListSheet: View {
             RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
                 .strokeBorder(isCurrent ? p.signal : p.borderSubtle, lineWidth: isCurrent ? 1.5 : 1)
         )
-        .opacity(isPast ? 0.42 : 1.0)
+        .opacity(isPast && !showJumpBadge ? 0.42 : 1.0)
     }
 }
 

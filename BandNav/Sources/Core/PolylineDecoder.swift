@@ -239,6 +239,18 @@ public struct RouteGeometryIndex: Sendable {
         return max(0.0, min(1.0, distanceToStepEnd / len))
     }
 
+    /// Maps an arbitrary progress distance (meters) along the route to its step index (used for simulator scrubbing).
+    public func stepIndex(forProgressMeters meters: Double) -> Int {
+        guard !stepEndOffsets.isEmpty else { return 0 }
+        let clamped = max(0.0, min(totalLengthMeters, meters))
+        for (idx, end) in stepEndOffsets.enumerated() {
+            if clamped <= end + 0.5 || idx == stepEndOffsets.count - 1 {
+                return idx
+            }
+        }
+        return max(0, stepEndOffsets.count - 1)
+    }
+
     /// Online Viterbi map-matching scoring candidate segments by:
     ///   cost = crossTrackDistance + headingMismatchPenalty(course, bearing) + physicalTransitionPenalty
     public func match(
@@ -272,8 +284,10 @@ public struct RouteGeometryIndex: Sendable {
         let windowMax: Double
         if let lastS = lastProgressMeters {
             windowMin = max(0.0, lastS - 25.0)
+            let nearDestAtEnd = coordinate.distance(to: fallbackDestination) <= 30.0 &&
+                lastStepIndex >= max(0, stepStartOffsets.count - 2)
             let maxForward = max(180.0, speedMps * clampedDt * 3.5 + 80.0)
-            windowMax = min(totalLengthMeters, lastS + maxForward)
+            windowMax = nearDestAtEnd ? totalLengthMeters : min(totalLengthMeters, lastS + maxForward)
         } else {
             // Startup fix: scan entire route so rider already down the street locks on immediately!
             windowMin = 0.0

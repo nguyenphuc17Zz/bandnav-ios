@@ -528,6 +528,62 @@ struct HomeView: View {
                     }
                     .buttonStyle(D3TactileButtonStyle())
                 }
+
+                Menu {
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: false)
+                    } label: {
+                        Label("Random đường quanh bạn (Auto Tua)", systemImage: "die.face.5.fill")
+                    }
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: true)
+                    } label: {
+                        Label("Random quanh bạn • Khóa máy 4s", systemImage: "lock.fill")
+                    }
+
+                    Divider()
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .hcmcComplex, lockScreenCountdown: false)
+                    } label: {
+                        Label("Random địa danh & vòng xuyến TP.HCM", systemImage: "building.2.fill")
+                    }
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startRandomTest(mode: .offlineStress, lockScreenCountdown: false)
+                    } label: {
+                        Label("Stress-Test 5 thế khó (Offline)", systemImage: "bolt.shield.fill")
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if viewModel.isLoadingRandomTest {
+                            ProgressView()
+                                .tint(p.amber)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "die.face.5.fill")
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        Text("Test ngẫu nhiên")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    .foregroundStyle(p.amber)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(p.amberSubtle))
+                    .overlay(
+                        Capsule().strokeBorder(p.amber.opacity(0.32), lineWidth: 1)
+                    )
+                } primaryAction: {
+                    D3Haptics.medium()
+                    isSearchFocused = false
+                    viewModel.startRandomTest(mode: .aroundMe, lockScreenCountdown: false)
+                }
             }
         }
         .scrollIndicators(.hidden)

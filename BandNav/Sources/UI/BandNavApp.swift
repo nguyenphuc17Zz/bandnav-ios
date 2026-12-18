@@ -48,14 +48,14 @@ private struct RootContainerView: View {
                 .preferredColorScheme(viewModel.preferredColorScheme)
         }
         .overlay {
-            if viewModel.isComputingRoutes {
+            if viewModel.isComputingRoutes || viewModel.isLoadingRandomTest {
                 ZStack {
                     Color.black.opacity(p.isLight ? 0.25 : 0.50).ignoresSafeArea()
                     VStack(spacing: 14) {
                         ProgressView()
                             .tint(p.signal)
                             .scaleEffect(1.25)
-                        Text("Đang giải mã điểm đến & tính lộ trình…")
+                        Text(viewModel.isLoadingRandomTest ? "Đang tạo tuyến test ngẫu nhiên…" : "Đang giải mã điểm đến & tính lộ trình…")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(p.textPrimary)
                     }
@@ -64,7 +64,7 @@ private struct RootContainerView: View {
                     .d3FloatingSurface(radius: D3Radius.tile)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
-                .animation(D3Spring.soft, value: viewModel.isComputingRoutes)
+                .animation(D3Spring.soft, value: viewModel.isComputingRoutes || viewModel.isLoadingRandomTest)
             }
         }
         .alert("Thông báo", isPresented: Binding(

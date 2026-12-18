@@ -67,7 +67,7 @@ public enum BandNotificationFormatter {
             let prefix = sym.isEmpty ? "" : "\(sym) "
             let roadSpoken = onRoad.map { " trên \($0)" } ?? ""
             return BandAlertPayload(
-                title: "\(prefix)TỚI ĐÍCH",
+                title: "\(prefix)ĐÃ TỚI NƠI!",
                 body: destinationName,
                 speechText: "Bạn đã đến \(destinationName)\(roadSpoken). Kết thúc dẫn đường."
             )
@@ -136,9 +136,12 @@ public enum BandNotificationFormatter {
         let shortAction = actionUltraShort(for: snapshot.upcomingManeuver)
 
         // Direction FIRST so the eye catches Left/Right in 0.1s on a narrow 286px wrist screen!
+        // Distinguish "SẮP TỚI" (approaching destination 50m..250m away) from "ĐÃ TỚI NƠI!" (true arrival at 0m).
         let title: String
         if snapshot.upcomingManeuver == .arrive {
-            title = "\(symPart)TỚI ĐÍCH • \(distText)"
+            title = imminent
+                ? "\(symPart)SẮP TỚI! \(distText)"
+                : "\(symPart)SẮP TỚI • \(distText)"
         } else if imminent {
             title = "\(symPart)\(shortAction) NGAY! \(distText)"
         } else {

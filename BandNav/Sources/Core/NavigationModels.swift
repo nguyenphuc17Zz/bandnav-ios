@@ -182,6 +182,8 @@ public enum ManeuverType: Codable, Equatable, Hashable, Sendable {
     }
 
     /// Infer maneuver from instruction text and optional geometric bearing delta (used for Apple MapKit).
+    /// Extracts the primary clause (before "rồi"/"sau đó"/"điểm đến") and checks first-occurring direction
+    /// so compound instructions can never match the wrong side.
     public static func inferFromInstruction(_ instruction: String, turnDeltaDegrees: Double?) -> ManeuverType {
         let lower = instruction.lowercased()
 
@@ -196,14 +198,41 @@ public enum ManeuverType: Codable, Equatable, Hashable, Sendable {
         if lower.contains("điểm đến") || lower.contains("đích") || lower.contains("destination") || lower.contains("đã đến") || lower.contains("arrive") {
             return .arrive
         }
-        if lower.contains("rẽ ngoặt trái") || lower.contains("ngoặt trái") || lower.contains("sharp left") { return .sharpLeft }
-        if lower.contains("rẽ ngoặt phải") || lower.contains("ngoặt phải") || lower.contains("sharp right") { return .sharpRight }
-        if lower.contains("chếch sang trái") || lower.contains("nhẹ sang trái") || lower.contains("giữ làn trái") || lower.contains("giữ bên trái") || lower.contains("slight left") || lower.contains("keep left") { return .slightLeft }
-        if lower.contains("chếch sang phải") || lower.contains("nhẹ sang phải") || lower.contains("giữ làn phải") || lower.contains("giữ bên phải") || lower.contains("slight right") || lower.contains("keep right") { return .slightRight }
-        if lower.contains("rẽ trái") || lower.contains("quẹo trái") || lower.contains("sang trái") || lower.contains("turn left") { return .left }
-        if lower.contains("rẽ phải") || lower.contains("quẹo phải") || lower.contains("sang phải") || lower.contains("turn right") { return .right }
-        if lower.contains("nhập vào") || lower.contains("merge") { return .merge }
-        if lower.contains("đi thẳng") || lower.contains("tiếp tục") || lower.contains("continue") || lower.contains("head ") {
+
+        // Isolate primary maneuver clause before secondary follow-up clauses
+        var primary = lower
+        for splitter in [" rồi ", ", sau đó", " sau đó ", ". ", ";"] {
+            if let r = primary.range(of: splitter) {
+                primary = String(primary[..<r.lowerBound])
+            }
+        }
+
+        // Compare earliest occurrence among directional keywords so first instruction wins
+        let candidates: [(ManeuverType, [String])] = [
+            (.sharpLeft, ["rẽ ngoặt trái", "rẽ ngoặt sang trái", "ngoặt trái", "rẽ gắt trái", "rẽ gắt sang trái", "sharp left"]),
+            (.sharpRight, ["rẽ ngoặt phải", "rẽ ngoặt sang phải", "ngoặt phải", "rẽ gắt phải", "rẽ gắt sang phải", "sharp right"]),
+            (.slightLeft, ["chếch sang trái", "chếch trái", "nhẹ sang trái", "nghiêng sang trái", "giữ làn trái", "giữ bên trái", "slight left", "keep left"]),
+            (.slightRight, ["chếch sang phải", "chếch phải", "nhẹ sang phải", "nghiêng sang phải", "giữ làn phải", "giữ bên phải", "slight right", "keep right"]),
+            (.left, ["rẽ trái", "quẹo trái", "sang trái", "turn left"]),
+            (.right, ["rẽ phải", "quẹo phải", "sang phải", "turn right"])
+        ]
+
+        var bestMatch: (index: String.Index, maneuver: ManeuverType)?
+        for (maneuver, phrases) in candidates {
+            for phrase in phrases {
+                if let range = primary.range(of: phrase) {
+                    if bestMatch == nil || range.lowerBound < bestMatch!.index {
+                        bestMatch = (range.lowerBound, maneuver)
+                    }
+                }
+            }
+        }
+        if let matched = bestMatch {
+            return matched.maneuver
+        }
+
+        if primary.contains("nhập vào") || primary.contains("merge") { return .merge }
+        if primary.contains("đi thẳng") || primary.contains("tiếp tục") || primary.contains("continue") || primary.contains("head ") {
             if let d = turnDeltaDegrees {
                 return classifyAngle(d)
             }
@@ -216,6 +245,48 @@ public enum ManeuverType: Codable, Equatable, Hashable, Sendable {
         return .straight
     }
 
+    /// Resolves maneuver from instruction text AND cross-checks Left vs Right against true map polyline geometry.
+    /// If text says Left while the blue route line unmistakably bends Right (+45°..+145°) — or vice versa —
+    /// trusts the true map geometry so Band notifications ALWAYS match the visual turn on the map!
+    public static func resolveWithGeometry(
+        instruction: String,
+        turnDeltaDegrees: Double?
+    ) -> (maneuver: ManeuverType, wasGeometryCorrected: Bool) {
+        let inferred = inferFromInstruction(instruction, turnDeltaDegrees: turnDeltaDegrees)
+        guard let delta = turnDeltaDegrees else {
+            return (inferred, false)
+        }
+
+        // Preserve explicit non-left/right maneuvers (roundabouts, U-turns, arrival, depart)
+        switch inferred {
+        case .roundabout, .uTurnLeft, .uTurnRight, .arrive, .depart:
+            return (inferred, false)
+        default:
+            break
+        }
+
+        let absDelta = abs(delta)
+        // Clear unambiguous geometric turn (45°..145°)
+        guard absDelta >= 45.0 && absDelta <= 145.0 else {
+            return (inferred, false)
+        }
+
+        let isTextLeft: Bool = (inferred == .left || inferred == .slightLeft || inferred == .sharpLeft)
+        let isTextRight: Bool = (inferred == .right || inferred == .slightRight || inferred == .sharpRight)
+
+        if isTextLeft && delta >= 45.0 {
+            return (classifyAngle(delta), true)
+        }
+        if isTextRight && delta <= -45.0 {
+            return (classifyAngle(delta), true)
+        }
+        if (inferred == .straight || inferred == .merge) && absDelta >= 52.0 {
+            return (classifyAngle(delta), true)
+        }
+
+        return (inferred, false)
+    }
+
     public static func classifyAngle(_ delta: Double) -> ManeuverType {
         let absDelta = abs(delta)
         if absDelta < 22.0 { return .straight }
@@ -223,6 +294,49 @@ public enum ManeuverType: Codable, Equatable, Hashable, Sendable {
         if absDelta >= 120.0 { return delta >= 0 ? .sharpRight : .sharpLeft }
         if absDelta >= 48.0 { return delta >= 0 ? .right : .left }
         return delta >= 0 ? .slightRight : .slightLeft
+    }
+
+    public var isRealTurn: Bool {
+        switch self {
+        case .left, .right, .sharpLeft, .sharpRight, .uTurnLeft, .uTurnRight, .roundabout:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+public enum PolylineBearingHelper {
+    /// Bearing of the initial segment over a robust window (default 18m) to resist curb/lane-divider kinks.
+    public static func initialBearing(of pts: [Coordinate], windowMeters: Double = 18.0) -> Double? {
+        guard pts.count >= 2 else { return nil }
+        let start = pts[0]
+        var traversed = 0.0
+        for i in 1..<pts.count {
+            traversed += pts[i - 1].distance(to: pts[i])
+            if traversed >= windowMeters && start.distance(to: pts[i]) >= 4.0 {
+                return start.bearing(to: pts[i])
+            }
+        }
+        let end = pts[pts.count - 1]
+        guard start.distance(to: end) >= 1.0 else { return nil }
+        return start.bearing(to: end)
+    }
+
+    /// Bearing leading into the end of a polyline over a robust window (default 18m).
+    public static func finalBearing(of pts: [Coordinate], windowMeters: Double = 18.0) -> Double? {
+        guard pts.count >= 2 else { return nil }
+        let end = pts[pts.count - 1]
+        var traversed = 0.0
+        for i in stride(from: pts.count - 2, through: 0, by: -1) {
+            traversed += pts[i].distance(to: pts[i + 1])
+            if traversed >= windowMeters && pts[i].distance(to: end) >= 4.0 {
+                return pts[i].bearing(to: end)
+            }
+        }
+        let start = pts[0]
+        guard start.distance(to: end) >= 1.0 else { return nil }
+        return start.bearing(to: end)
     }
 }
 
@@ -460,36 +574,48 @@ public struct NavigationRoute: Codable, Equatable, Identifiable, Sendable {
 }
 
 /// Google Maps-style micro-step cleaner: collapses meaningless <18m straight/slight/merge connector kinks
-/// and <12m unnamed intersection kinks so riders aren't nagged by "10m chếch trái" right before a real turn.
+/// WITHOUT ever swallowing a real turn (Left/Right/Sharp/U-Turn/Roundabout), and re-verifies subsequent turn
+/// geometry after merging so Left and Right can NEVER invert!
 public enum RouteStepMerger {
     public static func mergeInsignificantSteps(_ steps: [RouteStep]) -> [RouteStep] {
         guard steps.count >= 2 else { return steps }
 
         var merged: [RouteStep] = []
         merged.reserveCapacity(steps.count)
+        var didMergeIntoLast = false
 
         for (i, step) in steps.enumerated() {
-            guard !merged.isEmpty else {
+            guard let prev = merged.last else {
                 merged.append(step)
                 continue
             }
 
             let isLast = (i == steps.count - 1)
-            let isMinorConnector: Bool = {
-                switch step.maneuver {
-                case .straight, .slightLeft, .slightRight, .merge:
-                    return step.distanceMeters < 18.0
-                default:
-                    return false
+
+            // Geometric bend between previous step and this candidate connector
+            let bendAngle: Double = {
+                if let inB = PolylineBearingHelper.finalBearing(of: prev.polyline, windowMeters: 18.0),
+                   let outB = PolylineBearingHelper.initialBearing(of: step.polyline, windowMeters: 12.0) {
+                    return abs(Coordinate.turnDelta(from: inB, to: outB))
                 }
+                return 0.0
             }()
-            let isUnnamedIntersectionKink = !isLast &&
+
+            // NEVER swallow real turns (.left, .right, .sharp*, .uTurn*, .roundabout) or bends >= 32 deg!
+            let isMinorConnector: Bool = !step.maneuver.isRealTurn &&
+                bendAngle < 32.0 &&
+                step.distanceMeters < 18.0 &&
+                (step.maneuver == .straight || step.maneuver == .slightLeft || step.maneuver == .slightRight || step.maneuver == .merge)
+
+            let isUnnamedFlatKink: Bool = !isLast &&
+                !step.maneuver.isRealTurn &&
+                bendAngle < 28.0 &&
                 step.distanceMeters < 12.0 &&
                 (step.roadName == nil || step.roadName?.isEmpty == true)
 
-            if isMinorConnector || isUnnamedIntersectionKink {
-                let prev = merged.removeLast()
-                var combinedPolyline = prev.polyline
+            if isMinorConnector || isUnnamedFlatKink {
+                let removedPrev = merged.removeLast()
+                var combinedPolyline = removedPrev.polyline
                 for pt in step.polyline {
                     if let lastPt = combinedPolyline.last, lastPt.distance(to: pt) < 0.5 {
                         continue
@@ -497,25 +623,38 @@ public enum RouteStepMerger {
                     combinedPolyline.append(pt)
                 }
                 let updated = RouteStep(
-                    id: prev.id,
-                    index: prev.index,
-                    instruction: prev.instruction,
-                    roadName: prev.roadName ?? step.roadName,
-                    maneuver: prev.maneuver,
-                    distanceMeters: prev.distanceMeters + step.distanceMeters,
-                    durationSeconds: prev.durationSeconds + step.durationSeconds,
-                    startCoordinate: prev.startCoordinate,
+                    id: removedPrev.id,
+                    index: removedPrev.index,
+                    instruction: removedPrev.instruction,
+                    roadName: removedPrev.roadName ?? step.roadName,
+                    maneuver: removedPrev.maneuver,
+                    distanceMeters: removedPrev.distanceMeters + step.distanceMeters,
+                    durationSeconds: removedPrev.durationSeconds + step.durationSeconds,
+                    startCoordinate: removedPrev.startCoordinate,
                     endCoordinate: step.endCoordinate,
                     polyline: combinedPolyline
                 )
                 merged.append(updated)
+                didMergeIntoLast = true
             } else {
+                var verifiedManeuver = step.maneuver
+                if didMergeIntoLast,
+                   let inB = PolylineBearingHelper.finalBearing(of: prev.polyline, windowMeters: 22.0),
+                   let outB = PolylineBearingHelper.initialBearing(of: step.polyline, windowMeters: 18.0) {
+                    let delta = Coordinate.turnDelta(from: inB, to: outB)
+                    verifiedManeuver = ManeuverType.resolveWithGeometry(
+                        instruction: step.instruction,
+                        turnDeltaDegrees: delta
+                    ).maneuver
+                }
+                didMergeIntoLast = false
+
                 let reindexed = RouteStep(
                     id: step.id,
                     index: merged.count,
                     instruction: step.instruction,
                     roadName: step.roadName,
-                    maneuver: step.maneuver,
+                    maneuver: verifiedManeuver,
                     distanceMeters: step.distanceMeters,
                     durationSeconds: step.durationSeconds,
                     startCoordinate: step.startCoordinate,

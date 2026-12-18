@@ -78,6 +78,18 @@ final class RoutingService {
         return RoutingOutcome(routes: appleRoutes, fellBackFromQuotaCap: false, fellBackFromGoogleError: nil)
     }
 
+    /// Computes a free Apple MapKit route directly without ever touching Google Routes API quota
+    /// (used for Random Sofa Test routes around the user or across HCMC landmarks).
+    func computeFreeAppleRoute(
+        from origin: Coordinate,
+        to destination: ResolvedDestination,
+        settings: NavSettings
+    ) async throws -> NavigationRoute {
+        let routes = try await computeAppleRoutes(from: origin, to: destination, settings: settings)
+        guard let first = routes.first else { throw RoutingError.noRouteFound }
+        return first
+    }
+
     // MARK: - Apple MapKit Engine
 
     private func computeAppleRoutes(
@@ -118,8 +130,8 @@ final class RoutingService {
         var steps: [RouteStep] = []
         var prevEndBearing: Double?
 
-        // Drop zero/stub Apple MapKit steps (< 5m, especially the notorious 0m departure stub at index 0 and arrival stub at the end)
-        // so step[0] is ALWAYS the real first rideable road segment and never freezes at "10m" before moving!
+        // Drop ONLY the notorious 0m departure stub at index 0 and trailing 0m arrival stub at the very end.
+        // NEVER drop short steps in the middle of the route, or turn instructions can go missing!
         let droppedFirstRoadName: String? = {
             if let first = rawSteps.first, first.distance < 5.0 {
                 return RoadNameExtractor.extract(from: first.instructions)
@@ -127,14 +139,25 @@ final class RoutingService {
             return nil
         }()
 
-        let nonStubSteps = rawSteps.filter { $0.distance >= 5.0 }
-        let filteredSteps = nonStubSteps.isEmpty ? rawSteps : nonStubSteps
+        var filteredSteps: [MKRoute.Step] = []
+        filteredSteps.reserveCapacity(rawSteps.count)
+        for (rawIdx, step) in rawSteps.enumerated() {
+            let isFirstStub = (rawIdx == 0 && step.distance < 5.0 && rawSteps.count > 1)
+            let isLastStub = (rawIdx == rawSteps.count - 1 && step.distance < 5.0 && rawSteps.count > 1)
+            if isFirstStub || isLastStub {
+                continue
+            }
+            filteredSteps.append(step)
+        }
+        if filteredSteps.isEmpty {
+            filteredSteps = rawSteps
+        }
 
         for (i, mkStep) in filteredSteps.enumerated() {
             let pts = extractCoordinates(from: mkStep.polyline)
             guard let first = pts.first, let last = pts.last else { continue }
 
-            let startBearing = initialBearing(of: pts)
+            let startBearing = PolylineBearingHelper.initialBearing(of: pts, windowMeters: 18.0)
             let turnDelta: Double?
             if let prevB = prevEndBearing, let curB = startBearing {
                 turnDelta = Coordinate.turnDelta(from: prevB, to: curB)
@@ -146,7 +169,10 @@ final class RoutingService {
             if i == 0 {
                 maneuver = .depart
             } else {
-                maneuver = ManeuverType.inferFromInstruction(mkStep.instructions, turnDeltaDegrees: turnDelta)
+                maneuver = ManeuverType.resolveWithGeometry(
+                    instruction: mkStep.instructions,
+                    turnDeltaDegrees: turnDelta
+                ).maneuver
             }
 
             let durationRatio = mkRoute.distance > 0 ? (mkStep.distance / mkRoute.distance) : 0
@@ -169,7 +195,7 @@ final class RoutingService {
                 polyline: pts
             ))
 
-            if let endB = finalBearing(of: pts) {
+            if let endB = PolylineBearingHelper.finalBearing(of: pts, windowMeters: 18.0) {
                 prevEndBearing = endB
             }
         }
@@ -208,30 +234,6 @@ final class RoutingService {
             coords.append(Coordinate(latitude: c.latitude, longitude: c.longitude))
         }
         return coords
-    }
-
-    /// Bearing of the first meaningful segment (>= 8m) of a step polyline.
-    private func initialBearing(of pts: [Coordinate]) -> Double? {
-        guard pts.count >= 2 else { return nil }
-        let start = pts[0]
-        for i in 1..<pts.count {
-            if start.distance(to: pts[i]) >= 8.0 {
-                return start.bearing(to: pts[i])
-            }
-        }
-        return start.bearing(to: pts[pts.count - 1])
-    }
-
-    /// Bearing of the last meaningful segment (>= 8m) leading into the end of a step polyline.
-    private func finalBearing(of pts: [Coordinate]) -> Double? {
-        guard pts.count >= 2 else { return nil }
-        let end = pts[pts.count - 1]
-        for i in stride(from: pts.count - 2, through: 0, by: -1) {
-            if pts[i].distance(to: end) >= 8.0 {
-                return pts[i].bearing(to: end)
-            }
-        }
-        return pts[0].bearing(to: end)
     }
 
     // MARK: - Google Routes API v2 (TWO_WHEELER)

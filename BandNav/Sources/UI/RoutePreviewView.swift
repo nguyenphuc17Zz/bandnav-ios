@@ -403,30 +403,59 @@ struct RoutePreviewView: View {
                 }
                 .buttonStyle(D3TactileButtonStyle())
 
-                Button {
-                    D3Haptics.light()
-                    viewModel.startSelectedRoute(simulate4x: true)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(p.amber)
-                        Text("Chạy thử 3D tại nhà (tự chậm qua cua)")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(p.textPrimary)
+                HStack(spacing: 8) {
+                    Button {
+                        D3Haptics.light()
+                        viewModel.startSelectedRoute(simulate4x: true, lockScreenCountdown: false)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(p.amber)
+                            Text("Chạy thử 3D (Auto Tua)")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 42)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                .fill(p.bgTray)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                .strokeBorder(p.borderSubtle, lineWidth: 1)
+                        )
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 42)
-                    .background(
-                        RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
-                            .fill(p.bgTray)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
-                            .strokeBorder(p.borderSubtle, lineWidth: 1)
-                    )
+                    .buttonStyle(D3TactileButtonStyle())
+
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.startSelectedRoute(simulate4x: true, lockScreenCountdown: true)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 11, weight: .heavy))
+                            Text("Khóa máy 4s")
+                                .font(.system(size: 12, weight: .heavy))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(p.signal)
+                        .padding(.horizontal, 12)
+                        .frame(height: 42)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                .fill(p.signalSubtle)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                                .strokeBorder(p.signal.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(D3TactileButtonStyle())
                 }
-                .buttonStyle(D3TactileButtonStyle())
             }
         }
         .padding(16)

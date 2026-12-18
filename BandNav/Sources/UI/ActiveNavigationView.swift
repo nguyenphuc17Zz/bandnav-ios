@@ -13,6 +13,10 @@ struct ActiveNavigationView: View {
     @State private var bandPillPopped: Bool = false
     @State private var showBandPreviewPopover: Bool = false
     @State private var showTurnList: Bool = false
+    @State private var showBandHistorySheet: Bool = false
+    @State private var isStressToolsExpanded: Bool = false
+    @State private var isDraggingScrubber: Bool = false
+    @State private var dragScrubberFraction: Double = 0
 
     var body: some View {
         let p = D3Palette(scheme: colorScheme)
@@ -32,9 +36,29 @@ struct ActiveNavigationView: View {
                     )
             }
 
+            if viewModel.isSimulating4x,
+               viewModel.simulator.isGPSJitterEnabled,
+               let rawCoord = viewModel.simulator.lastRawSimulatedCoordinate {
+                Annotation("", coordinate: CLLocationCoordinate2D(latitude: rawCoord.latitude, longitude: rawCoord.longitude)) {
+                    ZStack {
+                        Circle()
+                            .fill(p.amber.opacity(0.28))
+                            .frame(width: 24, height: 24)
+                        Circle()
+                            .fill(p.amber)
+                            .frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                    }
+                }
+            }
+
             if let userCoord = currentDisplayCoordinate {
                 Annotation("", coordinate: userCoord) {
-                    RadarPulseMarker(accent: p.signal, isNavigatingChevron: viewModel.arrivalSummary == nil)
+                    RadarPulseMarker(
+                        accent: p.signal,
+                        isNavigatingChevron: viewModel.arrivalSummary == nil,
+                        headingDegrees: is3DCamera ? 0 : viewModel.liveHeading
+                    )
                 }
             }
 
@@ -69,12 +93,12 @@ struct ActiveNavigationView: View {
         }
         .onChange(of: viewModel.liveCoordinate) { _, _ in
             if is3DCamera && isFollowingUser && viewModel.arrivalSummary == nil {
-                updateNavigationCamera(animated: true)
+                updateNavigationCamera(animated: true, snappyLiveTracking: true)
             }
         }
         .onChange(of: viewModel.liveHeading) { _, _ in
             if is3DCamera && isFollowingUser && viewModel.arrivalSummary == nil {
-                updateNavigationCamera(animated: true)
+                updateNavigationCamera(animated: true, snappyLiveTracking: true)
             }
         }
         .onChange(of: is3DCamera) { _, now3D in
@@ -116,7 +140,19 @@ struct ActiveNavigationView: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showTurnList) {
-            TurnListSheet(route: route, currentStepIndex: snap?.currentStepIndex)
+            TurnListSheet(
+                route: route,
+                currentStepIndex: snap?.currentStepIndex,
+                onSelectStepForSimulation: viewModel.isSimulating4x ? { tappedIdx in
+                    viewModel.simulatorJumpToTurnStep(tappedIdx)
+                } : nil
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(viewModel.preferredColorScheme)
+        }
+        .sheet(isPresented: $showBandHistorySheet) {
+            BandAlertTimelineSheet(viewModel: viewModel)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .preferredColorScheme(viewModel.preferredColorScheme)
@@ -137,6 +173,49 @@ struct ActiveNavigationView: View {
             if let la = snap?.lookAheadTurn {
                 doubleTurnBanner(palette: p, lookAhead: la)
                     .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            if viewModel.isSimulating4x && viewModel.simulator.lockCountdownRemaining > 0 {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(p.amber)
+                    Text("Khóa màn hình ngay • Bắt đầu sau \(viewModel.simulator.lockCountdownRemaining)s")
+                        .font(.system(size: 12, weight: .heavy))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                    Spacer(minLength: 4)
+                    Button("Chạy ngay") {
+                        D3Haptics.light()
+                        viewModel.cancelLockCountdownAndStartNow()
+                    }
+                    .font(.system(size: 11, weight: .heavy))
+                    .foregroundStyle(Color(hex: 0x141416))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(p.amber))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous).fill(Color(hex: 0x141416)))
+                .shadow(color: p.shadowColor, radius: 10, y: 4)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            } else if viewModel.isSimulating4x && viewModel.simulator.tunnelRemainingSeconds > 0 {
+                HStack(spacing: 8) {
+                    Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                        .font(.system(size: 13, weight: .heavy))
+                        .foregroundStyle(.white)
+                    Text("Đang chui hầm mất GPS • Ra hầm sau \(String(format: "%.1fs", viewModel.simulator.tunnelRemainingSeconds))")
+                        .font(.system(size: 12, weight: .heavy))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous).fill(p.rose))
+                .shadow(color: p.rose.opacity(0.32), radius: 10, y: 4)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             if let toast = viewModel.toastMessage {
@@ -234,21 +313,7 @@ struct ActiveNavigationView: View {
                     Circle()
                         .fill(viewModel.isSimulating4x ? p.amber : (isOffRoute ? Color.white : p.emerald))
                         .frame(width: 7, height: 7)
-                    Text(
-                        viewModel.isSimulating4x
-                            ? (
-                                viewModel.simulator.isPausedRedLight
-                                    ? "ĐÈN ĐỎ • 0 KM/H"
-                                    : (
-                                        viewModel.simulator.isAlertReadPacing
-                                            ? "CHẠY THỬ • ĐỌC THẺ BAND"
-                                            : (viewModel.simulator.isSlowingForCorner
-                                                ? "CHẠY THỬ • CHẬM QUA CUA (1x)"
-                                                : "CHẠY THỬ 3D • \(Int(viewModel.simulator.speedMultiplier))x")
-                                    )
-                            )
-                            : (viewModel.isRerouting ? "ĐANG TÍNH LẠI ĐƯỜNG…" : "ĐANG DẪN ĐƯỜNG")
-                    )
+                    Text(simulatorOrLiveTopStatusText)
                     .font(.system(size: 10, weight: .heavy))
                     .tracking(0.4)
                     .foregroundStyle(secondaryText)
@@ -434,15 +499,30 @@ struct ActiveNavigationView: View {
                 .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
             }
 
-            // Interactive Simulator Lab Bar (visible ONLY during simulation, hidden 100% on real rides!)
+            // Interactive Compact Simulator Lab Deck (visible ONLY during simulation, hidden 100% on real rides!)
             if viewModel.isSimulating4x {
-                simulatorLabBar(palette: p)
+                simulatorLabDeck(palette: p)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Speedometer Dial (Left) + Live Band ANCS Pop Pill (Right)
+            // Speedometer Dial (Real ride) OR Compact Speed Pill (Simulation to keep 3D map spacious) + Live Band Pill
             HStack(alignment: .bottom, spacing: 10) {
-                SpeedometerDial(speedKmh: Int((snap?.speedKmh ?? 0).rounded()))
+                if viewModel.isSimulating4x {
+                    HStack(spacing: 4) {
+                        Text("\(Int((snap?.speedKmh ?? 0).rounded()))")
+                            .font(.system(size: 14, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(p.textPrimary)
+                        Text("km/h")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(p.textMuted)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .d3FloatingSurface(radius: 999)
+                } else {
+                    SpeedometerDial(speedKmh: Int((snap?.speedKmh ?? 0).rounded()))
+                }
 
                 Spacer(minLength: 6)
 
@@ -564,108 +644,345 @@ struct ActiveNavigationView: View {
         .animation(D3Spring.pop, value: showBandPreviewPopover)
     }
 
-    // MARK: - Interactive Simulator Lab Bar (Sofa Testing Only)
+    // MARK: - Compact Interactive Simulator Lab Deck (Sofa Testing Only)
 
-    private func simulatorLabBar(palette p: D3Palette) -> some View {
-        let isRedLight = viewModel.simulator.isPausedRedLight
-        let mult = Int(viewModel.simulator.speedMultiplier)
-        let speedLabel = (viewModel.simulator.isSlowingForCorner && mult > 1)
-            ? "\(mult)x→1x"
-            : "\(mult)x"
+    private var simulatorOrLiveTopStatusText: String {
+        if !viewModel.isSimulating4x {
+            return viewModel.isRerouting ? "ĐANG TÍNH LẠI ĐƯỜNG…" : "ĐANG DẪN ĐƯỜNG"
+        }
+        let sim = viewModel.simulator
+        if sim.lockCountdownRemaining > 0 {
+            return "CHỜ KHÓA MÁY • \(sim.lockCountdownRemaining)s"
+        }
+        if sim.tunnelRemainingSeconds > 0 {
+            return "CHUI HẦM • MẤT GPS"
+        }
+        if sim.isPausedRedLight {
+            return "ĐÈN ĐỎ • 0 KM/H"
+        }
+        if sim.isAlertReadPacing {
+            return "AUTO TUA • ĐỌC THẺ BAND"
+        }
+        if sim.isSlowingForCorner {
+            return "AUTO TUA • PHANH CUA (1x)"
+        }
+        return "\(sim.speedMode.shortLabel.uppercased()) • \(sim.activeEffectiveMultiplier)x"
+    }
 
-        return ScrollView(.horizontal) {
-            HStack(spacing: 7) {
-                Button {
-                    D3Haptics.light()
-                    viewModel.cycleSimulatorSpeed()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 11, weight: .heavy))
-                        Text(speedLabel)
-                            .font(.system(size: 12, weight: .heavy, design: .rounded))
-                            .monospacedDigit()
+    private func simulatorLabDeck(palette p: D3Palette) -> some View {
+        let sim = viewModel.simulator
+        let isRedLight = sim.isPausedRedLight
+        let displayFrac = isDraggingScrubber ? dragScrubberFraction : sim.progressFraction
+        let displayMeters = displayFrac * sim.totalRouteMeters
+        let speedPillLabel: String = {
+            if sim.speedMode == .auto {
+                return sim.isSlowingForCorner ? "Auto→1x" : "Auto \(sim.activeEffectiveMultiplier)x"
+            }
+            return sim.isSlowingForCorner && sim.speedMode != .x1
+                ? "\(sim.speedMode.shortLabel)→1x"
+                : sim.speedMode.shortLabel
+        }()
+        let hasCollision = viewModel.alertCollisionCount > 0
+
+        return VStack(spacing: 7) {
+            // Live Band Alert Read-Pacing Countdown Strip (visible ONLY during the 4.5s/5.2s read pause)
+            if sim.isAlertReadPacing && sim.alertReadRemainingSeconds > 0.05 {
+                let ratio = max(0.0, min(1.0, sim.alertReadRemainingSeconds / max(0.1, sim.alertReadTotalSeconds)))
+                HStack(spacing: 8) {
+                    Image(systemName: "applewatch.radiowaves.left.and.right")
+                        .font(.system(size: 11, weight: .heavy))
+                        .foregroundStyle(p.emerald)
+                    Text("Đọc thẻ Band • \(String(format: "%.1fs", sim.alertReadRemainingSeconds))")
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(p.textPrimary)
+
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(p.bgTray)
+                            Capsule()
+                                .fill(p.emerald)
+                                .frame(width: max(4, g.size.width * ratio))
+                        }
                     }
+                    .frame(height: 5)
+
+                    Button("Bỏ qua") {
+                        D3Haptics.light()
+                        viewModel.skipSimulatorAlertReadPacing()
+                    }
+                    .font(.system(size: 10, weight: .heavy))
                     .foregroundStyle(p.signal)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
                     .background(Capsule().fill(p.signalSubtle))
                 }
+                .padding(.horizontal, 4)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // Row 1: Video-Style Route Timeline Scrubber with Turn Milestone Dots
+            HStack(spacing: 8) {
+                GeometryReader { geo in
+                    let w = max(1, geo.size.width)
+                    let thumbX = max(8, min(w - 8, w * displayFrac))
+
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(p.bgTray)
+                            .frame(height: 6)
+
+                        Capsule()
+                            .fill(p.signal)
+                            .frame(width: max(6, w * displayFrac), height: 6)
+
+                        ForEach(Array(sim.turnMarkerFractions.enumerated()), id: \.offset) { _, markFrac in
+                            Circle()
+                                .fill(markFrac <= displayFrac ? Color.white : p.amber)
+                                .frame(width: 5, height: 5)
+                                .position(x: max(4, min(w - 4, w * markFrac)), y: 11)
+                        }
+
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 16, height: 16)
+                            .overlay(Circle().stroke(p.signal, lineWidth: 2.5))
+                            .shadow(color: p.shadowColor, radius: 3, y: 1)
+                            .position(x: thumbX, y: 11)
+                    }
+                    .frame(height: 22)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { val in
+                                let f = max(0.0, min(0.995, val.location.x / w))
+                                isDraggingScrubber = true
+                                dragScrubberFraction = f
+                            }
+                            .onEnded { val in
+                                let f = max(0.0, min(0.995, val.location.x / w))
+                                isDraggingScrubber = false
+                                D3Haptics.light()
+                                viewModel.scrubSimulator(toFraction: f)
+                            }
+                    )
+                }
+                .frame(height: 22)
+
+                Text("\(BandNotificationFormatter.formatDistanceShort(displayMeters))/\(BandNotificationFormatter.formatDistanceShort(sim.totalRouteMeters))")
+                    .font(.system(size: 10, weight: .heavy, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(p.textSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 4)
+
+            // Row 2: Compact Primary Transport & Auto-Speed Strip
+            HStack(spacing: 6) {
+                Button {
+                    D3Haptics.light()
+                    viewModel.simulatorJumpToPreviousTurn()
+                } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 12, weight: .heavy))
+                        .foregroundStyle(p.textPrimary)
+                        .frame(width: 34, height: 32)
+                        .background(Capsule().fill(p.bgTray))
+                }
                 .buttonStyle(D3TactileButtonStyle())
+                .accessibilityLabel("Tua lại cua trước")
 
                 Button {
                     D3Haptics.light()
                     viewModel.toggleSimulatorRedLight()
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isRedLight ? "play.fill" : "pause.fill")
-                            .font(.system(size: 11, weight: .heavy))
-                        Text(isRedLight ? "Chạy tiếp" : "Đèn đỏ")
-                            .font(.system(size: 12, weight: .heavy))
-                    }
-                    .foregroundStyle(isRedLight ? Color(hex: 0x141416) : p.textPrimary)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(isRedLight ? p.amber : p.bgTray))
+                    Image(systemName: isRedLight ? "play.fill" : "pause.fill")
+                        .font(.system(size: 12, weight: .heavy))
+                        .foregroundStyle(isRedLight ? Color(hex: 0x141416) : p.textPrimary)
+                        .frame(width: 36, height: 32)
+                        .background(Capsule().fill(isRedLight ? p.amber : p.bgTray))
                 }
                 .buttonStyle(D3TactileButtonStyle())
+                .accessibilityLabel(isRedLight ? "Chạy tiếp" : "Giả lập đèn đỏ")
 
                 Button {
                     D3Haptics.light()
                     viewModel.simulatorJumpToNextTurn()
                 } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 12, weight: .heavy))
+                        .foregroundStyle(p.textPrimary)
+                        .frame(width: 34, height: 32)
+                        .background(Capsule().fill(p.bgTray))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+                .accessibilityLabel("Nhảy tới cua kế")
+
+                Button {
+                    D3Haptics.light()
+                    viewModel.cycleSimulatorSpeed()
+                } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "forward.end.fill")
+                        Image(systemName: sim.speedMode == .auto ? "bolt.fill" : "gauge.with.dots.needle.67percent")
+                            .font(.system(size: 10, weight: .heavy))
+                        Text(speedPillLabel)
+                            .font(.system(size: 11, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(sim.isSlowingForCorner ? Color(hex: 0x141416) : p.signal)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Capsule().fill(sim.isSlowingForCorner ? p.amber : p.signalSubtle))
+                }
+                .buttonStyle(D3TactileButtonStyle())
+
+                Spacer(minLength: 0)
+
+                Button {
+                    D3Haptics.light()
+                    showBandHistorySheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "list.bullet.rectangle.portrait")
                             .font(.system(size: 11, weight: .heavy))
-                        Text("Cua kế")
-                            .font(.system(size: 12, weight: .heavy))
+                        Text("\(viewModel.bandAlertHistory.count)")
+                            .font(.system(size: 11, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                        if hasCollision {
+                            Circle()
+                                .fill(p.amber)
+                                .frame(width: 6, height: 6)
+                        }
                     }
                     .foregroundStyle(p.textPrimary)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
                     .background(Capsule().fill(p.bgTray))
                 }
                 .buttonStyle(D3TactileButtonStyle())
+                .accessibilityLabel("Lịch sử thẻ Band")
 
                 Button {
-                    D3Haptics.medium()
-                    viewModel.simulatorInjectOffRoute()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.uturn.left.circle.fill")
-                            .font(.system(size: 11, weight: .heavy))
-                        Text("Lệch 75m")
-                            .font(.system(size: 12, weight: .heavy))
+                    D3Haptics.light()
+                    withAnimation(D3Spring.pop) {
+                        isStressToolsExpanded.toggle()
                     }
-                    .foregroundStyle(p.rose)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(p.roseSubtle))
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "flask.fill")
+                            .font(.system(size: 11, weight: .heavy))
+                        Image(systemName: isStressToolsExpanded ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 8, weight: .heavy))
+                    }
+                    .foregroundStyle((isStressToolsExpanded || sim.isGPSJitterEnabled) ? Color(hex: 0x141416) : p.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Capsule().fill((isStressToolsExpanded || sim.isGPSJitterEnabled) ? p.amber : p.bgTray))
                 }
                 .buttonStyle(D3TactileButtonStyle())
-
-                Button {
-                    D3Haptics.medium()
-                    viewModel.simulatorInjectWrongWay()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 11, weight: .heavy))
-                        Text("Ngược 180°")
-                            .font(.system(size: 12, weight: .heavy))
-                    }
-                    .foregroundStyle(p.amber)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(p.amberSubtle))
-                }
-                .buttonStyle(D3TactileButtonStyle())
+                .accessibilityLabel("Mở công cụ Stress-Test")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+
+            // Row 3: Expandable Real-World Stress-Test Pills (Collapsed by default to keep 3D map spacious!)
+            if isStressToolsExpanded {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        Button {
+                            D3Haptics.medium()
+                            viewModel.toggleSimulatorGPSJitter()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text(sim.isGPSJitterEnabled ? "Nhiễu GPS: BẬT" : "Nhiễu GPS")
+                                    .font(.system(size: 11, weight: .heavy))
+                            }
+                            .foregroundStyle(sim.isGPSJitterEnabled ? Color(hex: 0x141416) : p.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(sim.isGPSJitterEnabled ? p.amber : p.bgTray))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+
+                        Button {
+                            D3Haptics.medium()
+                            viewModel.simulatorInjectTunnelBlackout()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text("Chui hầm")
+                                    .font(.system(size: 11, weight: .heavy))
+                            }
+                            .foregroundStyle(p.rose)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(p.roseSubtle))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+
+                        Button {
+                            D3Haptics.medium()
+                            viewModel.simulatorInjectOffRoute()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.uturn.left.circle.fill")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text("Lệch 75m")
+                                    .font(.system(size: 11, weight: .heavy))
+                            }
+                            .foregroundStyle(p.rose)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(p.roseSubtle))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+
+                        Button {
+                            D3Haptics.medium()
+                            viewModel.simulatorInjectWrongWay()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text("Ngược 180°")
+                                    .font(.system(size: 11, weight: .heavy))
+                            }
+                            .foregroundStyle(p.amber)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(p.amberSubtle))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+
+                        Button {
+                            D3Haptics.medium()
+                            viewModel.rerollRandomTest()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "die.face.5.fill")
+                                    .font(.system(size: 10, weight: .heavy))
+                                Text("Đổi đường")
+                                    .font(.system(size: 11, weight: .heavy))
+                            }
+                            .foregroundStyle(p.signal)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(p.signalSubtle))
+                        }
+                        .buttonStyle(D3TactileButtonStyle())
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
         }
-        .scrollIndicators(.hidden)
-        .d3FloatingSurface(radius: 999)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .d3FloatingSurface(radius: D3Radius.tile)
+        .animation(D3Spring.soft, value: sim.isAlertReadPacing)
+        .animation(D3Spring.pop, value: isStressToolsExpanded)
     }
 
     // MARK: - Live Band Pill & Mini OLED Wrist Card
@@ -745,6 +1062,24 @@ struct ActiveNavigationView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.84))
                     .lineLimit(4)
+            }
+
+            if !viewModel.bandAlertHistory.isEmpty {
+                Button {
+                    D3Haptics.light()
+                    showBandPreviewPopover = false
+                    showBandHistorySheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Xem lịch sử \(viewModel.bandAlertHistory.count) thẻ")
+                            .font(.system(size: 10, weight: .heavy))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .heavy))
+                    }
+                    .foregroundStyle(p.emerald)
+                    .padding(.top, 2)
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(14)
@@ -826,7 +1161,7 @@ struct ActiveNavigationView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(summary.wasSimulated4x ? "MÔ PHỎNG 4x" : "THỜI GIAN")
+                    Text(summary.wasSimulated4x ? "MÔ PHỎNG AUTO" : "THỜI GIAN")
                         .font(.system(size: 10, weight: .heavy))
                         .tracking(0.5)
                         .foregroundStyle(p.textMuted)
@@ -844,40 +1179,69 @@ struct ActiveNavigationView: View {
             }
 
             HStack(spacing: 10) {
-                Button {
-                    if isSaved {
-                        D3Haptics.light()
-                    } else {
-                        D3Haptics.success()
+                if summary.wasSimulated4x {
+                    Button {
+                        D3Haptics.medium()
+                        viewModel.rerollRandomTest()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "die.face.5.fill")
+                                .font(.system(size: 14, weight: .bold))
+                            Text("Test tuyến mới")
+                                .font(.system(size: 14, weight: .heavy))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .padding(.horizontal, 12)
+                        .foregroundStyle(p.signal)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .fill(p.signalSubtle)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .strokeBorder(p.signal.opacity(0.30), lineWidth: 1)
+                        )
                     }
-                    viewModel.toggleBookmark(
-                        name: summary.destinationName,
-                        address: summary.destinationAddress,
-                        coordinate: summary.coordinate
-                    )
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                            .font(.system(size: 14, weight: .bold))
-                        Text(isSaved ? "Đã lưu" : "Lưu điểm quen")
-                            .font(.system(size: 14, weight: .heavy))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                    .buttonStyle(D3TactileButtonStyle())
+                } else {
+                    Button {
+                        if isSaved {
+                            D3Haptics.light()
+                        } else {
+                            D3Haptics.success()
+                        }
+                        viewModel.toggleBookmark(
+                            name: summary.destinationName,
+                            address: summary.destinationAddress,
+                            coordinate: summary.coordinate
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 14, weight: .bold))
+                            Text(isSaved ? "Đã lưu" : "Lưu điểm quen")
+                                .font(.system(size: 14, weight: .heavy))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .padding(.horizontal, 12)
+                        .foregroundStyle(isSaved ? p.signal : p.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .fill(isSaved ? p.signalSubtle : p.bgTray)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                                .strokeBorder(isSaved ? p.signal.opacity(0.35) : p.borderSubtle, lineWidth: 1)
+                        )
                     }
-                    .padding(.horizontal, 12)
-                    .foregroundStyle(isSaved ? p.signal : p.textPrimary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(
-                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
-                            .fill(isSaved ? p.signalSubtle : p.bgTray)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
-                            .strokeBorder(isSaved ? p.signal.opacity(0.35) : p.borderSubtle, lineWidth: 1)
-                    )
+                    .buttonStyle(D3TactileButtonStyle())
                 }
-                .buttonStyle(D3TactileButtonStyle())
 
                 Button {
                     D3Haptics.success()
@@ -966,7 +1330,7 @@ struct ActiveNavigationView: View {
         }
     }
 
-    private func updateNavigationCamera(animated: Bool) {
+    private func updateNavigationCamera(animated: Bool, snappyLiveTracking: Bool = false) {
         let targetCam: MapCamera
 
         if is3DCamera, let user = currentDisplayCoordinate {
@@ -1014,8 +1378,15 @@ struct ActiveNavigationView: View {
         }
 
         if animated {
-            withAnimation(D3Spring.soft) {
-                cameraPosition = .camera(targetCam)
+            if snappyLiveTracking {
+                // Tight linear 0.24s tracking matches 4 Hz fixes -> eliminates visual map lag behind Band alerts!
+                withAnimation(.linear(duration: 0.24)) {
+                    cameraPosition = .camera(targetCam)
+                }
+            } else {
+                withAnimation(D3Spring.soft) {
+                    cameraPosition = .camera(targetCam)
+                }
             }
         } else {
             cameraPosition = .camera(targetCam)
@@ -1041,5 +1412,185 @@ struct ActiveNavigationView: View {
         case .off:
             return "🔇 Tắt giọng nói"
         }
+    }
+}
+
+// MARK: - Live Band Alert Timeline Sheet (Measures Exact Spacing & Overlap Warnings)
+
+struct BandAlertTimelineSheet: View {
+    @ObservedObject var viewModel: NavigationViewModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let timeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+
+    var body: some View {
+        let p = D3Palette(scheme: colorScheme)
+        let records = viewModel.bandAlertHistory
+        let minDelta = viewModel.minAlertSpacingSeconds
+        let collisions = viewModel.alertCollisionCount
+
+        NavigationStack {
+            Group {
+                if records.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "applewatch.radiowaves.left.and.right")
+                            .font(.largeTitle)
+                            .foregroundStyle(p.textMuted)
+                        Text("Chưa có thẻ Band nào trong chuyến này")
+                            .font(.headline)
+                        Text("Bắt đầu chạy thử hoặc dẫn đường — mỗi lần bắn thẻ lên Band 11 Pro sẽ ghi mốc giây chi tiết tại đây.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 30)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            // Spacing & Collision Health Summary
+                            HStack(spacing: 8) {
+                                metricBox(
+                                    label: "TỔNG THẺ",
+                                    value: "\(records.count)",
+                                    accent: p.signal,
+                                    palette: p
+                                )
+                                metricBox(
+                                    label: "NHỊP GẦN NHẤT",
+                                    value: minDelta.map { String(format: "+%.1fs", $0) } ?? "—",
+                                    accent: (minDelta ?? 99) >= 3.5 ? p.emerald : p.amber,
+                                    palette: p
+                                )
+                                metricBox(
+                                    label: "SÁT NHAU <3.5s",
+                                    value: collisions == 0 ? "0 ✓" : "\(collisions) !",
+                                    accent: collisions == 0 ? p.emerald : p.amber,
+                                    palette: p
+                                )
+                            }
+
+                            VStack(spacing: 8) {
+                                ForEach(Array(records.enumerated()), id: \.element.id) { idx, rec in
+                                    alertRow(record: rec, index: idx + 1, palette: p)
+                                }
+                            }
+                        }
+                        .padding(14)
+                    }
+                }
+            }
+            .background(p.bgCanvas.ignoresSafeArea())
+            .navigationTitle("Lịch sử thẻ Band")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Đóng") { dismiss() }
+                        .fontWeight(.bold)
+                        .foregroundStyle(p.signal)
+                }
+            }
+        }
+    }
+
+    private func metricBox(label: String, value: String, accent: Color, palette p: D3Palette) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 9, weight: .heavy))
+                .tracking(0.4)
+                .foregroundStyle(p.textMuted)
+            Text(value)
+                .font(.system(size: 17, weight: .heavy, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .fill(p.bgCard)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .strokeBorder(p.borderSubtle, lineWidth: 1)
+        )
+    }
+
+    private func alertRow(record: BandAlertRecord, index: Int, palette p: D3Palette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("#\(index)")
+                    .font(.system(size: 10, weight: .heavy, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(p.textMuted)
+
+                Text(Self.timeFormatter.string(from: record.timestamp))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(p.textSecondary)
+
+                Text(record.eventLabel)
+                    .font(.system(size: 9, weight: .heavy))
+                    .foregroundStyle(p.signal)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(p.signalSubtle))
+
+                Spacer(minLength: 4)
+
+                if let delta = record.deltaSeconds {
+                    let tooClose = record.isTooCloseWarning
+                    Text(String(format: "+%.1fs ", delta) + (tooClose ? "⚠️" : "✓"))
+                        .font(.system(size: 10, weight: .heavy, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(tooClose ? Color(hex: 0x141416) : p.emerald)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(tooClose ? p.amber : p.emeraldSubtle))
+                }
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(record.title)
+                        .font(.system(size: 14, weight: .heavy, design: .rounded))
+                        .foregroundStyle(.white)
+                    if !record.body.isEmpty {
+                        Text(record.body)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.84))
+                            .lineLimit(3)
+                    }
+                }
+                Spacer(minLength: 4)
+                if record.doublePulse {
+                    Text("2 NHỊP")
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(Color(hex: 0x141416))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(p.amber))
+                }
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: D3Radius.row, style: .continuous)
+                    .fill(Color(hex: 0x09090B))
+            )
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .fill(p.bgCard)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: D3Radius.tile, style: .continuous)
+                .strokeBorder(record.isTooCloseWarning ? p.amber.opacity(0.65) : p.borderSubtle, lineWidth: 1)
+        )
     }
 }

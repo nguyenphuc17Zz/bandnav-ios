@@ -122,7 +122,10 @@ public final class TurnByTurnEngine {
         public static let roadSnapMaxDistanceMeters: Double = 28.0
         public static let rerouteCooldownSeconds: TimeInterval = 20.0
 
-        public static let arrivalRadiusMeters: Double = 25.0
+        public static let arrivalRadiusMeters: Double = 22.0
+        public static let arrivalSimulatedRadiusMeters: Double = 16.0
+        public static let arrivalMaxRemainingRouteMeters: Double = 38.0
+        public static let arrivalSimulatedMaxRemainingMeters: Double = 18.0
         public static let gpsLostTimeoutSeconds: TimeInterval = 30.0
 
         public static let idleAnchorRadiusMeters: Double = 20.0
@@ -185,6 +188,47 @@ public final class TurnByTurnEngine {
         self.consecutiveOffRouteCount = 0
         self.consecutiveWrongWayCount = 0
         self.lastRerouteRequestDate = now
+    }
+
+    /// Repositions engine progress forward OR backward during interactive route simulation
+    /// (scrubber, previous/next turn buttons, or tapping a step in TurnListSheet),
+    /// re-arming all turn alerts from `targetStepIndex` onward without re-firing `.started`.
+    public func repositionForSimulation(
+        toStepIndex targetStepIndex: Int,
+        progressMeters: Double,
+        now: Date = Date()
+    ) {
+        let clampedStep = max(0, min(max(0, route.steps.count - 1), targetStepIndex))
+        let clampedProgress = max(0.0, min(geometryIndex.totalLengthMeters, progressMeters))
+
+        self.currentStepIndex = clampedStep
+        self.lastMatchedProgressMeters = clampedProgress
+        self.lastMatchResult = nil
+        self.hasArrived = false
+        self.hasAutoStopped = false
+        self.hasStarted = true
+        self.consecutiveOffRouteCount = 0
+        self.consecutiveWrongWayCount = 0
+        self.lastStraightHeartbeatRemaining = nil
+        self.lastValidFixDate = now
+        self.gpsLostAlertFired = false
+        self.idleAnchorCoordinate = nil
+        self.idleAnchorDate = nil
+
+        // Keep prior steps (< clampedStep) marked fired, and re-arm all steps >= clampedStep
+        self.firedPostTurnForStep = Set(0..<clampedStep)
+        self.firedPrepareForStep = Set(0..<clampedStep)
+        self.firedMidCountdownForStep = Set(0..<clampedStep)
+        self.firedImminentForStep = Set(0..<clampedStep)
+    }
+
+    /// Fast-forwards the GPS watchdog clock past 30s to test real tunnel GPS-loss alert delivery cleanly.
+    public func simulateTunnelGPSLoss(now: Date = Date()) -> NavigationEvent? {
+        guard !hasArrived, !hasAutoStopped else { return nil }
+        hasStarted = true
+        gpsLostAlertFired = false
+        lastValidFixDate = now.addingTimeInterval(-(Constants.gpsLostTimeoutSeconds + 1.5))
+        return checkGPSWatchdog(now: now)
     }
 
     /// Computes speed-adaptive or fixed (prepare, imminent) thresholds in meters.
@@ -258,18 +302,8 @@ public final class TurnByTurnEngine {
 
         var events: [NavigationEvent] = []
 
-        // 1. Check arrival at destination first
+        // 1. Check Idle Auto-Stop first (prevent battery drain when parked near destination or idle too long)
         let distToDestination = coordinate.distance(to: route.destinationCoordinate)
-        if distToDestination <= Constants.arrivalRadiusMeters &&
-            (currentStepIndex >= max(0, route.steps.count - 2) || route.distanceMeters <= 120) {
-            hasArrived = true
-            let onRoad = route.steps.last?.roadName
-            let snap = buildSnapshot(at: coordinate, match: lastMatchResult, speedMps: speedMps, isOffRoute: false)
-            events.append(.arrived(destinationName: route.destinationName, onRoad: onRoad))
-            return NavigationTickResult(snapshot: snap, events: events)
-        }
-
-        // 2. Check Idle Auto-Stop (prevent battery drain when parked near destination or idle too long)
         if let idleEvent = evaluateIdleAutoStop(
             coordinate: coordinate,
             speedMps: speedMps,
@@ -282,7 +316,7 @@ public final class TurnByTurnEngine {
             return NavigationTickResult(snapshot: snap, events: events)
         }
 
-        // 3. Continuous 1D Viterbi Map-Matching (distance + heading + physical continuity)
+        // 2. Continuous 1D Viterbi Map-Matching (distance + heading + physical continuity)
         let match = geometryIndex.match(
             coordinate: coordinate,
             courseDegrees: courseDegrees,
@@ -291,6 +325,24 @@ public final class TurnByTurnEngine {
             lastStepIndex: currentStepIndex,
             elapsedSeconds: elapsedSinceLastFix
         )
+
+        // 3. Synchronized arrival check: requires BOTH close crow-flies distance AND short remaining route
+        //    so passing behind a block on a loop street or simulating far from the red pin NEVER triggers early!
+        let isHighPrecisionSim = horizontalAccuracy <= 5.5
+        let effectiveArrivalRadius = isHighPrecisionSim ? Constants.arrivalSimulatedRadiusMeters : Constants.arrivalRadiusMeters
+        let effectiveRemainingLimit = isHighPrecisionSim ? Constants.arrivalSimulatedMaxRemainingMeters : Constants.arrivalMaxRemainingRouteMeters
+        if distToDestination <= effectiveArrivalRadius &&
+            match.remainingRouteMeters <= effectiveRemainingLimit &&
+            (match.stepIndex >= max(0, route.steps.count - 2) || route.distanceMeters <= 120) {
+            hasArrived = true
+            currentStepIndex = max(currentStepIndex, match.stepIndex)
+            lastMatchedProgressMeters = match.progressMeters
+            lastMatchResult = match
+            let onRoad = route.steps.last?.roadName
+            let snap = buildSnapshot(at: route.destinationCoordinate, match: match, speedMps: speedMps, isOffRoute: false)
+            events.append(.arrived(destinationName: route.destinationName, onRoad: onRoad))
+            return NavigationTickResult(snapshot: snap, events: events)
+        }
 
         // 4. Dynamic accuracy-adaptive off-route threshold (Google Maps style: 38m..65m)
         let dynamicOffRouteThreshold = max(

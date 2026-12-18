@@ -670,4 +670,158 @@ final class BandNavCoreTests: XCTestCase {
             XCTFail("Expected inline coordinates extraction from chat message")
         }
     }
+
+    func testLeftRightGeometryCrossCheckAndNoTurnSwallowing() {
+        // 1. Compound clause must prioritize first maneuver ("Rẽ phải ... rồi rẽ trái" -> .right)
+        XCTAssertEqual(
+            ManeuverType.inferFromInstruction("Rẽ phải vào Lê Đức Thọ rồi rẽ trái vào hẻm", turnDeltaDegrees: 88),
+            .right
+        )
+
+        // 2. Geometry Cross-Check corrects an inverted text turn when blue polyline bends +90 deg Right
+        let fixedRight = ManeuverType.resolveWithGeometry(
+            instruction: "Rẽ trái vào Đường A",
+            turnDeltaDegrees: 88.0
+        )
+        XCTAssertEqual(fixedRight.maneuver, .right)
+        XCTAssertTrue(fixedRight.wasGeometryCorrected)
+
+        let fixedLeft = ManeuverType.resolveWithGeometry(
+            instruction: "Rẽ phải vào Đường B",
+            turnDeltaDegrees: -86.0
+        )
+        XCTAssertEqual(fixedLeft.maneuver, .left)
+        XCTAssertTrue(fixedLeft.wasGeometryCorrected)
+
+        // 3. RouteStepMerger MUST NOT swallow a short 10m 90-degree unnamed Left turn!
+        let a = Coordinate(latitude: 10.77000, longitude: 106.70000)
+        let b = Coordinate(latitude: 10.77200, longitude: 106.70000) // ~222m North
+        let c = Coordinate(latitude: 10.77200, longitude: 106.69991) // ~10m West (90 deg LEFT!)
+        let d = Coordinate(latitude: 10.77350, longitude: 106.69920) // ~180m NW
+        let stepsWithShortRealTurn = [
+            RouteStep(index: 0, instruction: "Đi Bắc", roadName: "Đường 1", maneuver: .depart, distanceMeters: 222, durationSeconds: 25, startCoordinate: a, endCoordinate: b, polyline: [a, b]),
+            RouteStep(index: 1, instruction: "Rẽ trái", roadName: nil, maneuver: .left, distanceMeters: 10, durationSeconds: 3, startCoordinate: b, endCoordinate: c, polyline: [b, c]),
+            RouteStep(index: 2, instruction: "Chếch phải vào Đường 2", roadName: "Đường 2", maneuver: .slightRight, distanceMeters: 180, durationSeconds: 20, startCoordinate: c, endCoordinate: d, polyline: [c, d])
+        ]
+        let preserved = RouteStepMerger.mergeInsignificantSteps(stepsWithShortRealTurn)
+        XCTAssertEqual(preserved.count, 3, "A 10m 90-degree real Left turn must NEVER be swallowed!")
+        XCTAssertEqual(preserved[1].maneuver, .left)
+    }
+
+    func testArrivalWordingsAndSynchronizedLoopArrivalProtection() {
+        let settings = NavSettings()
+        // 1. Pre-arrival card MUST say "SẮP TỚI", NOT "TỚI ĐÍCH"
+        let preSnap = NavigationSnapshot(
+            currentStepIndex: 1,
+            totalSteps: 2,
+            upcomingManeuver: .arrive,
+            onRoadName: "Lê Đức Thọ",
+            toRoadName: "Hồ Câu Tôm",
+            destinationName: "Hồ Câu Tôm",
+            distanceToTurnMeters: 220,
+            nextSegmentLengthMeters: nil,
+            remainingRouteMeters: 220,
+            remainingDurationSeconds: 25,
+            speedMetersPerSecond: 9,
+            lookAheadTurn: nil,
+            isOffRoute: false,
+            prepareThresholdMeters: 250,
+            imminentThresholdMeters: 50
+        )
+        let preCard = BandNotificationFormatter.format(event: .prepare(preSnap), settings: settings)
+        XCTAssertTrue(preCard.title.contains("SẮP TỚI"), "Got: \(preCard.title)")
+        XCTAssertFalse(preCard.title.contains("ĐÃ TỚI NƠI"))
+
+        let arrivedCard = BandNotificationFormatter.format(
+            event: .arrived(destinationName: "Hồ Câu Tôm", onRoad: "Lê Đức Thọ"),
+            settings: settings
+        )
+        XCTAssertTrue(arrivedCard.title.contains("ĐÃ TỚI NƠI"))
+
+        // 2. Passing 14m behind destination on step 0 while 280m of road remains MUST NOT trigger early arrival!
+        let p0 = Coordinate(latitude: 10.77000, longitude: 106.70000)
+        let p1 = Coordinate(latitude: 10.77150, longitude: 106.70000) // ~166m North (passes 14m West of dest!)
+        let p2 = Coordinate(latitude: 10.77150, longitude: 106.70013) // ~14m East
+        let p3 = Coordinate(latitude: 10.77060, longitude: 106.70013) // ~100m South -> dest right across from step 0!
+        let loopRoute = NavigationRoute(
+            name: "Block Loop", summary: "", engineUsed: .appleMapKit,
+            destinationName: "Nhà Mặt Tiền", destinationCoordinate: p3,
+            distanceMeters: 280, durationSeconds: 35,
+            steps: [
+                RouteStep(index: 0, instruction: "Đi Bắc", roadName: "Hẻm Sau", maneuver: .depart, distanceMeters: p0.distance(to: p1), durationSeconds: 18, startCoordinate: p0, endCoordinate: p1, polyline: [p0, p1]),
+                RouteStep(index: 1, instruction: "Rẽ phải", roadName: "Đường Ngang", maneuver: .right, distanceMeters: p1.distance(to: p2), durationSeconds: 3, startCoordinate: p1, endCoordinate: p2, polyline: [p1, p2]),
+                RouteStep(index: 2, instruction: "Rẽ phải vào Mặt Tiền", roadName: "Mặt Tiền", maneuver: .right, distanceMeters: p2.distance(to: p3), durationSeconds: 14, startCoordinate: p2, endCoordinate: p3, polyline: [p2, p3])
+            ],
+            polyline: [p0, p1, p2, p3]
+        )
+        let engine = TurnByTurnEngine(route: loopRoute, settings: settings)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = engine.processLocation(p0, speedMetersPerSecond: 8, courseDegrees: 0, horizontalAccuracy: 5, timestamp: t0)
+        // Drive right behind the destination (only ~14m crow-flies from p3, but ~214m of route remains!)
+        let behindDest = engine.processLocation(
+            Coordinate(latitude: 10.77060, longitude: 106.70000),
+            speedMetersPerSecond: 8,
+            courseDegrees: 0,
+            horizontalAccuracy: 5,
+            timestamp: t0.addingTimeInterval(8)
+        )
+        XCTAssertFalse(behindDest.events.contains { if case .arrived = $0 { return true }; return false }, "Must NOT arrive early while 200m of road remains!")
+    }
+
+    func testSimulationRepositionTunnelLossStressRouteAndJitterResilience() {
+        // 1. Offline Stress-Test route & Random generators
+        let stress = SampleTestRouteBuilder.buildSaigonStressRoute()
+        XCTAssertEqual(stress.steps.count, 5)
+        XCTAssertGreaterThan(stress.distanceMeters, 2200.0)
+        XCTAssertGreaterThan(stress.steps[0].distanceMeters, 1000.0)
+        XCTAssertLessThan(stress.steps[2].distanceMeters, 120.0) // tight double-turn!
+
+        let randomOff = SampleTestRouteBuilder.buildRandomOfflineRoute()
+        XCTAssertGreaterThanOrEqual(randomOff.steps.count, 4)
+
+        let pair = SampleTestRouteBuilder.randomHCMCComplexPair()
+        XCTAssertNotEqual(pair.origin.name, pair.destination.name)
+        let pairDist = pair.origin.coordinate.distance(to: pair.destination.coordinate)
+        XCTAssertGreaterThanOrEqual(pairDist, 1400.0)
+
+        // 2. Rewind & Re-arm via repositionForSimulation
+        let engine = TurnByTurnEngine(route: stress, settings: NavSettings())
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let poly = stress.polyline
+        guard let nearTurn = PolylineDecoder.coordinate(atDistance: 1185, along: poly),
+              let onStep1 = PolylineDecoder.coordinate(atDistance: 1320, along: poly),
+              let beforePrepare = PolylineDecoder.coordinate(atDistance: 1090, along: poly) else {
+            return XCTFail("Failed sampling stress polyline")
+        }
+
+        _ = engine.processLocation(nearTurn.coordinate, speedMetersPerSecond: 8, courseDegrees: nearTurn.bearing, horizontalAccuracy: 5, timestamp: t0)
+        let s1Tick = engine.processLocation(onStep1.coordinate, speedMetersPerSecond: 8, courseDegrees: onStep1.bearing, horizontalAccuracy: 5, timestamp: t0.addingTimeInterval(15))
+        XCTAssertEqual(s1Tick.snapshot.currentStepIndex, 1)
+
+        // Rewind back to step 0 inside prepare zone (130m <= 150m threshold) -> must re-arm and re-fire .prepare WITHOUT re-firing .started!
+        engine.repositionForSimulation(toStepIndex: 0, progressMeters: 1080, now: t0.addingTimeInterval(20))
+        let rewindTick = engine.processLocation(beforePrepare.coordinate, speedMetersPerSecond: 8, courseDegrees: beforePrepare.bearing, horizontalAccuracy: 5, timestamp: t0.addingTimeInterval(21))
+        XCTAssertEqual(rewindTick.snapshot.currentStepIndex, 0)
+        XCTAssertFalse(rewindTick.events.contains { if case .started = $0 { return true }; return false })
+        XCTAssertTrue(rewindTick.events.contains { if case .prepare = $0 { return true }; return false })
+
+        // 3. Tunnel GPS Loss simulation & automatic recovery
+        let tunnelEvent = engine.simulateTunnelGPSLoss(now: t0.addingTimeInterval(25))
+        XCTAssertEqual(tunnelEvent, .gpsLost)
+
+        // 4. Viterbi resilience under ±18m Saigon alley GPS jitter (accuracy = 20m -> dynamic offRoute = 52m)
+        let jittered = Coordinate(
+            latitude: beforePrepare.coordinate.latitude + 0.00014,
+            longitude: beforePrepare.coordinate.longitude - 0.00010
+        ) // ~18m lateral jitter
+        let jitterTick = engine.processLocation(
+            jittered,
+            speedMetersPerSecond: 8,
+            courseDegrees: beforePrepare.bearing + 12.0,
+            horizontalAccuracy: 20.0,
+            timestamp: t0.addingTimeInterval(29)
+        )
+        XCTAssertFalse(jitterTick.snapshot.isOffRoute, "Viterbi must absorb ±18m alley GPS jitter cleanly")
+        XCTAssertNotNil(jitterTick.snapshot.snappedCoordinate)
+    }
 }
